@@ -1,0 +1,516 @@
+"""Commands, values, settings and output modes that no other suite ran (TOOLS-4760): EXPLAIN, SHOW BINS, typed values,
+geospatial and collection index queries, GET, SET and RESET, command files, the output modes, the interactive prompt
+and the config file options that need a server to show. CI runs this suite against each supported server version."""
+
+import json
+import os
+import pty
+import select
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+import aerospike
+from parameterized import parameterized
+
+import utils
+
+NS = "test"
+SERVER = ["--no-config-file", "-h", utils.SERVER_IP, "-p", str(utils.PORT)]
+POLYGON = '{"type": "Polygon", "coordinates": [[[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]]]}'
+
+
+def setUpModule():
+    utils.run_containers(utils.SET_NAME, 1, version=utils.AEROSPIKE_VERSION)
+    utils.create_client()
+
+
+def tearDownModule():
+    utils.shutdown_containers(utils.SET_NAME)
+
+
+def aql(commands: str, args=(), env=None) -> str:
+    """Runs the commands, separated by semicolons, and returns stdout and stderr together."""
+    out = utils.run_aql(SERVER + list(args) + ["-c", commands], timeout=60, env=env)
+    return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+
+
+def rows(commands: str, args=()) -> list:
+    """The rows of the last JSON document the commands printed."""
+    return utils.json_documents(aql(commands, ["-o", "json"] + list(args)))[-1][0]
+
+
+def stored(set_: str, key) -> dict | None:
+    try:
+        return utils.as_client.get((NS, set_, key))[2]
+    except aerospike.exception.RecordNotFound:
+        return None
+
+
+def records(set_: str) -> dict:
+    """Each record of the set, by its stored key; a record stored without its key is under None."""
+    return {key[2]: bins for key, _, bins in utils.as_client.query(NS, set_).results()}
+
+
+def node_name() -> str:
+    for error, response in utils.as_client.info_all("node").values():
+        if error is None:
+            return response.split("\t")[-1].strip()
+
+
+class ExplainTest(unittest.TestCase):
+    def test_explain_a_stored_record(self):
+        utils.as_client.put((NS, "explain", "key1"), {"a": 1})
+        row = rows("explain select * from test.explain where pk = 'key1'")[0]
+
+        digest = bytes(aerospike.calc_digest(NS, "explain", "key1"))
+        self.assertEqual(row["DIGEST"], digest.hex().upper())
+        self.assertEqual(row["PARTITION"], (digest[0] | digest[1] << 8) & 4095)
+        self.assertEqual(row["KEY_TYPE"], "STRING")
+        self.assertEqual(row["NAMESPACE"], NS)
+        self.assertEqual(row["SET"], "explain")
+        self.assertEqual(row["MASTER NODE"], node_name())
+        self.assertEqual(row["POLICY_KEY"], "AS_POLICY_KEY_SEND")
+        self.assertEqual(row["TIMEOUT"], 1000)
+        self.assertEqual(row["UDF"], "FALSE")
+        self.assertEqual(row["STATUS"], "")
+
+    def test_explain_a_missing_record_with_an_integer_key(self):
+        row = rows("explain select * from test.explain where pk = 7")[0]
+
+        self.assertEqual(row["DIGEST"], bytes(aerospike.calc_digest(NS, "explain", 7)).hex().upper())
+        self.assertEqual(row["KEY_TYPE"], "INTEGER")
+        self.assertIn("AEROSPIKE_ERR_RECORD_NOT_FOUND", row["STATUS"])
+
+    def test_explain_follows_the_timeout_setting(self):
+        row = rows("set timeout 2500; explain select * from test.explain where pk = 'key1'")[0]
+        self.assertEqual(row["TIMEOUT"], 2500)
+
+    def test_explain_as_a_table(self):
+        out = aql("explain select * from test.explain where pk = 'key1'")
+
+        self.assertIn("| DIGEST ", out)
+        self.assertIn("1 row in set", out)
+
+
+class ShowTest(unittest.TestCase):
+    def test_show_bins_is_refused_by_database_7_and_later(self):
+        """Every supported server is 7.0 or later, which removed the bins info command."""
+        self.assertIn("Bins command not supported on server version >= 7.0.0.0", aql("show bins"))
+
+
+class TypedValueTest(unittest.TestCase):
+    @parameterized.expand(
+        [
+            ("int", "INT('42')", 42),
+            ("decimal", "DECIMAL('42')", 42),
+            ("numeric", "NUMERIC(42)", 42),
+            ("cast_as_int", "CAST('123' AS INT)", 123),
+            ("float", "FLOAT('1.5')", 1.5),
+            ("real", "REAL(2.5)", 2.5),
+            ("bool", "BOOL(1)", True),
+            ("cast_as_bool", "CAST(0 AS BOOL)", False),
+            ("string", "STRING(77)", "77"),
+            ("char", "CHAR(7)", "7"),
+            ("text", "TEXT('t')", "t"),
+            ("varchar", "VARCHAR(8)", "8"),
+            ("cast_as_string", "CAST(7 AS STRING)", "7"),
+            ("json", 'JSON(\'{"a": 1.2, "b": [1, 2, 3], "c": true}\')', {"a": 1.2, "b": [1, 2, 3], "c": True}),
+            ("list", 'LIST(\'[1, "two", 3]\')', [1, "two", 3]),
+            ("map", 'MAP(\'{"a": 1, "b": 2}\')', {"a": 1, "b": 2}),
+            ("lower_case_type_name", "list('[1]')", [1]),
+        ]
+    )
+    def test_insert_a_typed_value(self, name, value, expected):
+        out = aql("insert into test.typed (PK, v) values ('{}', {})".format(name, value))
+
+        self.assertIn("OK, 1 record affected.", out)
+        self.assertEqual(stored("typed", name), {"v": expected})
+
+    def test_insert_geojson(self):
+        point = '{"type": "Point", "coordinates": [123.4, -56.7]}'
+        self.assertIn("OK, 1 record affected.", aql("insert into test.typed (PK, v) values ('geo', GEOJSON('{}'))".format(point)))
+
+        self.assertEqual(json.loads(str(stored("typed", "geo")["v"])), json.loads(point))
+
+    @parameterized.expand(
+        [
+            ("list_from_an_object", 'LIST(\'{"a": 1}\')', "Invalid LIST value"),
+            ("map_from_an_array", "MAP('[1, 2]')", "Invalid MAP value"),
+            ("json", "JSON('{bad')", "Invalid JSON value"),
+            ("int", "INT('42abc')", "Cannot cast"),
+            ("float", "FLOAT('1.5x')", "Cannot cast"),
+            ("bool", "BOOL('maybe')", "Cannot cast"),
+            ("unknown_type", "CAST('1' AS NOSUCH)", "Unsupported command format"),
+            ("geojson", "GEOJSON('not json')", "Error: (160)"),
+        ]
+    )
+    def test_an_invalid_value_is_refused(self, name, value, error):
+        out = aql("insert into test.typed (PK, v) values ('bad-{}', {})".format(name, value))
+
+        self.assertIn(error, out)
+        self.assertIsNone(stored("typed", "bad-" + name))
+
+    def test_select_shows_the_types(self):
+        aql("insert into test.shown (PK, l, m) values ('k', LIST('[1, \"two\"]'), MAP('{\"a\": 1}'))")
+        out = aql("select * from test.shown where pk = 'k'")
+
+        self.assertIn("LIST('[1, \"two\"]')", out)
+        self.assertIn("MAP('{\"a\":1}')", out)
+
+    def test_select_without_types(self):
+        aql("insert into test.shown (PK, l, m) values ('k', LIST('[1, \"two\"]'), MAP('{\"a\": 1}'))")
+        out = aql("set output_types false; select * from test.shown where pk = 'k'")
+
+        self.assertIn('[1, "two"]', out)
+        self.assertIn('{"a":1}', out)
+        self.assertNotIn("LIST(", out)
+        self.assertNotIn("MAP(", out)
+
+    def test_cast_primary_key(self):
+        aql("insert into test.typed (PK, v) values (CAST('55' AS INT), 1)")
+        self.assertEqual(stored("typed", 55), {"v": 1})
+
+
+class IndexQueryTest(unittest.TestCase):
+    """Geospatial queries, and queries of list and map indexes."""
+
+    @classmethod
+    def setUpClass(cls):
+        aql(
+            "insert into test.geo (PK, loc, tags, m, scores) values ('p1', "
+            "GEOJSON('{\"type\": \"Point\", \"coordinates\": [1.0, 1.0]}'), LIST('[\"a\", \"b\"]'), "
+            "MAP('{\"k1\": \"v1\"}'), LIST('[5, 50]')); "
+            "insert into test.geo (PK, loc, tags, m, scores) values ('p2', "
+            "GEOJSON('{\"type\": \"Point\", \"coordinates\": [50.0, 50.0]}'), LIST('[\"c\"]'), "
+            "MAP('{\"k2\": \"v2\"}'), LIST('[500]')); "
+            "insert into test.geo (PK, area) values ('r1', GEOJSON('" + POLYGON + "'))"
+        )
+        utils.create_index("geo-loc", "geo", "loc", "geo2dsphere")
+        utils.create_index("geo-area", "geo", "area", "geo2dsphere")
+        utils.create_index("geo-tags", "geo", "tags", "string", "list")
+        utils.create_index("geo-scores", "geo", "scores", "numeric", "list")
+        utils.create_index("geo-m-keys", "geo", "m", "string", "mapkeys")
+        utils.create_index("geo-m-values", "geo", "m", "string", "mapvalues")
+
+    def keys(self, where: str) -> list:
+        return sorted(row["PK"] for row in rows("select * from test.geo " + where))
+
+    def test_points_within_a_polygon(self):
+        self.assertEqual(self.keys("where loc within GEOJSON('{}')".format(POLYGON)), ["p1"])
+
+    def test_regions_that_contain_a_point(self):
+        point = '{"type": "Point", "coordinates": [5.0, 5.0]}'
+        self.assertEqual(self.keys("where area contains CAST('{}' AS GEOJSON)".format(point)), ["r1"])
+
+    def test_no_region_contains_a_point_outside(self):
+        point = '{"type": "Point", "coordinates": [20.0, 20.0]}'
+        self.assertEqual(self.keys("where area contains CAST('{}' AS GEOJSON)".format(point)), [])
+
+    def test_within_needs_geojson(self):
+        self.assertIn("Syntax error", aql("select * from test.geo where loc within 'notgeo'"))
+
+    @parameterized.expand(
+        [
+            ("list", "in list where tags = 'b'", ["p1"]),
+            ("list_range", "in list where scores between 1 and 100", ["p1"]),
+            ("map_keys", "in mapkeys where m = 'k2'", ["p2"]),
+            ("map_values", "in mapvalues where m = 'v1'", ["p1"]),
+        ]
+    )
+    def test_collection_index(self, _, where, expected):
+        self.assertEqual(self.keys(where), expected)
+
+    def test_unknown_index_type(self):
+        self.assertIn("Unsupported command format", aql("select * from test.geo in nosuchtype where m = 'v1'"))
+
+
+class SettingTest(unittest.TestCase):
+    @parameterized.expand(
+        [
+            ("verbose", "false"),
+            ("output", "TABLE"),
+            ("output_types", "true"),
+            ("timeout", "1000"),
+            ("socket_timeout", "-1"),
+            ("lua_userpath", "/opt/aerospike/usr/udf/lua"),
+            ("record_ttl", "0"),
+            ("record_print_metadata", "false"),
+            ("key_send", "true"),
+            ("durable_delete", "false"),
+            ("scan_records_per_second", "0"),
+            ("no_bins", "false"),
+        ]
+    )
+    def test_set_get_and_reset(self, name, default):
+        value = {"false": "true", "true": "false", "TABLE": "RAW", "-1": "3000",
+                 "/opt/aerospike/usr/udf/lua": "udfs"}.get(default, "2500")
+        out = aql("get {0}; set {0} {1}; get {0}; reset {0}; get {0}".format(name, value))
+
+        self.assertEqual(out.count("{} = {}\n".format(name.upper(), default)), 3, out)
+        self.assertEqual(out.count("{} = {}\n".format(name.upper(), value)), 2, out)
+
+    @parameterized.expand([("get", "get nosuch"), ("set", "set nosuch 1"), ("reset", "reset nosuch")])
+    def test_unknown_setting(self, _, command):
+        self.assertIn("Unsupported command format", aql(command))
+
+    def test_record_ttl(self):
+        aql("set record_ttl 1000; insert into test.settings (PK, a) values ('ttl', 1)")
+        ttl = utils.as_client.get((NS, "settings", "ttl"))[1]["ttl"]
+
+        self.assertGreater(ttl, 900)
+        self.assertLessEqual(ttl, 1000)
+
+    def test_key_send(self):
+        aql("insert into test.sent (PK, a) values ('with-key', 1); set key_send false; "
+            "insert into test.sent (PK, a) values ('without-key', 2)")
+
+        self.assertEqual(records("sent"), {"with-key": {"a": 1}, None: {"a": 2}})
+
+    def test_durable_delete_reaches_the_server(self):
+        """Community Edition refuses a durable delete, which shows aql asked for one."""
+        utils.as_client.put((NS, "settings", "durable"), {"a": 1})
+        out = aql("set durable_delete true; delete from test.settings where pk = 'durable'")
+
+        self.assertIn("AEROSPIKE_ERR_ENTERPRISE_ONLY", out)
+        self.assertEqual(stored("settings", "durable"), {"a": 1})
+
+    def test_record_print_metadata(self):
+        utils.as_client.put((NS, "settings", "meta"), {"a": 1})
+        out = aql("set record_print_metadata true; select * from test.settings where pk = 'meta'")
+
+        self.assertIn("{ttl}", out)
+        self.assertIn("{gen}", out)
+
+    def test_no_bins(self):
+        utils.as_client.put((NS, "nobins", "k"), {"secret_bin": 1})
+        out = aql("set no_bins true; select * from test.nobins")
+
+        self.assertIn("{digest}", out)
+        self.assertNotIn("secret_bin", out)
+        self.assertIn("1 row in set", out)
+
+    def test_echo(self):
+        out = aql("set echo false; show namespaces; set echo true; show sets")
+
+        self.assertNotIn("show namespaces", out)
+        self.assertIn("show sets", out)
+
+    def test_verbose_option_logs_the_client(self):
+        self.assertIn("Add node", aql("show namespaces", ["-v"]))
+
+
+class CommandFileTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.dir)
+
+    def command_file(self, key: str) -> str:
+        path = os.path.join(self.dir, key + ".aql")
+
+        with open(path, "w") as f:
+            f.write("insert into test.files (PK, a) values ('{0}', 1)\n-- a comment\n\n"
+                    "select a from test.files where pk = '{0}'\n".format(key))
+
+        return path
+
+    def assert_ran(self, out: str, key: str):
+        self.assertIn("OK, 1 record affected.", out)
+        self.assertIn('"{}"'.format(key), out)
+        self.assertIn("1 row in set", out)
+        self.assertEqual(stored("files", key), {"a": 1})
+
+    def test_file_option(self):
+        out = utils.run_aql(SERVER + ["-f", self.command_file("option")], timeout=60)
+
+        self.assertEqual(out.returncode, 0)
+        self.assert_ran(out.stdout.decode(), "option")
+
+    def test_run_command(self):
+        self.assert_ran(aql("run '{}'".format(self.command_file("run"))), "run")
+
+    def test_run_a_missing_file(self):
+        missing = os.path.join(self.dir, "missing.aql")
+        self.assertIn("Error: cannot open file {} : No such file or directory".format(missing),
+                      aql("run '{}'".format(missing)))
+
+    def test_file_option_with_a_missing_file(self):
+        missing = os.path.join(self.dir, "missing.aql")
+        out = utils.run_aql(SERVER + ["-f", missing], timeout=60)
+
+        self.assertIn("Error: cannot open file {} : No such file or directory".format(missing),
+                      out.stdout.decode() + out.stderr.decode())
+
+
+class OutputModeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        utils.as_client.put((NS, "output", "r1"), {"a": 1, "l": [1, 2]})
+
+    def test_mute_hides_rows(self):
+        out = aql("select * from test.output where pk = 'r1'; insert into test.output (PK, a) values ('m1', 2)",
+                  ["-o", "mute"])
+
+        self.assertNotIn('"r1"', out)
+        self.assertNotIn("+--", out)
+        self.assertIn("1 row in set", out)
+        self.assertIn("OK, 1 record affected.", out)
+        self.assertEqual(stored("output", "m1"), {"a": 2})
+
+    def test_set_output_mute_and_back(self):
+        out = aql("set output mute; select * from test.output where pk = 'r1'; set output table; "
+                  "select * from test.output where pk = 'r1'")
+
+        self.assertEqual(out.count('"r1"'), 1)
+
+    def test_raw_rows(self):
+        out = aql("select * from test.output where pk = 'r1'", ["-o", "raw"])
+
+        self.assertIn("*************************** 1. row ***************************", out)
+        self.assertIn('PK: "r1"', out)
+        self.assertIn("a: 1\n", out)
+        self.assertIn("l: LIST('[1, 2]')\n", out)
+
+    def test_show_as_raw(self):
+        out = aql("show namespaces", ["-o", "raw"])
+
+        self.assertIn('namespaces: "test"\n', out)
+        self.assertIn("1 row in set", out)
+
+    def test_show_muted(self):
+        out = aql("show namespaces", ["-o", "mute"])
+
+        self.assertNotIn('"test"', out)
+        self.assertIn("1 row in set", out)
+
+    def test_json_error(self):
+        out = aql("select * from test.output where pk = 'missing'", ["-o", "json"])
+        status = utils.json_documents(out)[-1][-1][0]
+
+        self.assertEqual(status["Status"], 2)
+        self.assertIn("AEROSPIKE_ERR_RECORD_NOT_FOUND", status["Message"])
+
+    def test_json_query_error(self):
+        out = aql("select * from test.output where a = 1", ["-o", "json"])
+        status = utils.json_documents(out)[-1][-1][0]
+
+        self.assertEqual(status["Status"], 201)
+        self.assertIn("AEROSPIKE_ERR_INDEX_NOT_FOUND", status["Message"])
+
+    @parameterized.expand([("raw", "raw"), ("mute", "mute")])
+    def test_error(self, _, mode):
+        out = aql("select * from test.output where pk = 'missing'", ["-o", mode])
+        self.assertIn("Error: (2) ", out)
+
+    def test_help_for_a_command(self):
+        self.assertIn("SELECT <bins> FROM <ns>[.<set>]", aql("help select"))
+
+    def test_help_for_an_unknown_command(self):
+        self.assertIn("ERROR: 404: COMMAND NOT FOUND : nosuch", aql("help nosuch"))
+
+
+class InteractiveTest(unittest.TestCase):
+    """aql at a terminal, with its readline prompt and history."""
+
+    def test_prompt(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [utils.aql_path()] + SERVER,
+            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+            env=dict(os.environ, HOME=home, TERM="dumb"),
+        )
+        os.close(slave)
+        self.addCleanup(os.close, master)
+
+        output = b""
+
+        def read_until(text: bytes, count: int):
+            """Reads until the text has appeared count times, or to the end of the output."""
+            nonlocal output
+            deadline = time.time() + 30
+
+            while output.count(text) < count and time.time() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.2)
+
+                if ready:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:
+                        return
+
+                    if not chunk:
+                        return
+
+                    output += chunk
+
+        read_until(b"aql> ", 1)
+        os.write(master, b"show namespaces\r")
+        read_until(b"aql> ", 2)
+        os.write(master, b"get output\r")
+        read_until(b"aql> ", 3)
+        os.write(master, b"exit\r")
+        # aql may not exit while its output waits to be read.
+        read_until(b"\0", 1)
+        rc = proc.wait(timeout=30)
+        text = output.decode(errors="replace")
+
+        self.assertEqual(rc, 0, text)
+        self.assertIn('"test"', text)
+        self.assertIn("OUTPUT = TABLE", text)
+
+        with open(os.path.join(home, ".aql_history")) as f:
+            # macOS's libedit writes a space as \040; GNU readline writes it as is.
+            history = f.read().replace("\\040", " ")
+
+        self.assertIn("show namespaces", history)
+        self.assertIn("get output", history)
+
+
+class ConfigFileOptionTest(unittest.TestCase):
+    """The [cluster] and [aql] options of a config file, shown with GET against a server."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.dir)
+
+    def run_with(self, content: str, args=()) -> str:
+        path = os.path.join(self.dir, "astools.conf")
+
+        with open(path, "w") as f:
+            f.write(content)
+
+        out = utils.run_aql(
+            ["--only-config-file", path] + list(args)
+            + ["-c", "get timeout; get socket_timeout; get output; get output_types; get lua_userpath"],
+            timeout=60, env=dict(os.environ, HOME=self.dir),
+        )
+        return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+
+    def test_cluster_and_aql_sections(self):
+        out = self.run_with(
+            '[cluster]\nhost = "{}"\nport = {}\n'
+            '[aql]\ntimeout = 2500\nsocket-timeout = 3000\nthreadpoolsize = 4\noutputmode = "raw"\n'
+            'outputtypes = false\nudfuser = "/tmp/udfs"\n'.format(utils.SERVER_IP, utils.PORT)
+        )
+
+        for line in ["TIMEOUT = 2500", "SOCKET_TIMEOUT = 3000", "OUTPUT = RAW", "OUTPUT_TYPES = false",
+                     "LUA_USERPATH = /tmp/udfs"]:
+            self.assertIn(line + "\n", out)
+
+    def test_instance_sections(self):
+        """An instance reads [cluster_<instance>], and [aql_<instance>] in place of [aql]."""
+        out = self.run_with(
+            '[cluster]\nhost = "192.0.2.1"\n[cluster_x]\nhost = "{}"\nport = {}\n'
+            '[aql]\ntimeout = 2500\n[aql_x]\ntimeout = 777\noutputmode = "mute"\n'.format(utils.SERVER_IP, utils.PORT),
+            ["--instance", "x"],
+        )
+
+        self.assertIn("TIMEOUT = 777\n", out)
+        self.assertIn("OUTPUT = MUTE\n", out)
