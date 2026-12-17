@@ -42,7 +42,8 @@ USERS = {
 SELECT_SEED = "SELECT * FROM test.sa WHERE PK = 'seed'"
 SEED_ROW = '| "seed" | 7 |'
 INVALID_CREDENTIAL = "AEROSPIKE_INVALID_CREDENTIAL"
-LOGIN_FAILED = "Error 65: Failed to connect\n"
+# From C client 8.0.0, the hosts tried follow, as in "Failed to connect to [1] host(s): ...".
+LOGIN_FAILED = "Error 65: Failed to connect"
 
 
 def server_conf(port: int) -> str:
