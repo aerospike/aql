@@ -92,8 +92,10 @@ class AggregateTest(unittest.TestCase):
         self.assertIn("| 20 ", out)
         self.assertIn("1 row in set", out)
 
-    def test_lua_userpath_setting(self):
-        out = aql("set lua_userpath '{}'; aggregate test2.sum_even_a() on test.agg".format(LUA))
+    @parameterized.expand([("quoted", "'{}'".format(LUA)), ("unquoted", LUA)])
+    def test_lua_userpath_setting(self, _, path):
+        """An unquoted path once stopped at its first slash (TOOLS-4761)."""
+        out = aql("set lua_userpath {}; aggregate test2.sum_even_a() on test.agg".format(path))
         self.assertIn("| 20 ", out)
 
     def test_aggregate_without_the_module_in_the_lua_user_path(self):

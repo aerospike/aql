@@ -47,7 +47,7 @@
 extern void destroy_vector(as_vector* list, bool is_name);
 extern int destroy_aconfig(aconfig* ac);
 
-void strncpy_and_strip_quotes(char* to, const char* from, size_t size);
+static char* set_value(const char* cmd, const char* name);
 static bool is_quoted_literal(char* s);
 static bool check_illegal_characters(char* s);
 
@@ -388,13 +388,16 @@ aql_parserun_set(tokenizer* tknzr)
 	GET_NEXT_TOKEN_OR_ERROR(NULL);
 	char* name = strdup(tknzr->tok);
 
-	GET_NEXT_TOKEN_OR_ERROR(NULL);
-	char* value = tknzr->tok;
+	// The value is read whole from the command: the lexer splits a path such as /tmp/udf at each slash, and refuses
+	// characters such as ~. Its first token is only for an error message.
+	char* value = set_value(tknzr->ocmd, name);
+	get_next_token(tknzr);
 
-	if (! option_set(g_config, name, value)) {
+	if (! value || ! option_set(g_config, name, value)) {
 		predicting_parse_error(tknzr);
 	}
 
+	free(value);
 	free(name);
 	return NULL;
 }
@@ -451,38 +454,55 @@ map_enum_to_string(map_enum_string map[], int value)
 	return "unknown";
 }
 
-void
-strncpy_and_strip_quotes(char* to, const char* from, size_t size)
-{
-	size_t len = 0;
-	for (; len < size; len++) {
-		if (from[len] == '\0') {
-			break;
-		}
-	}
-	if (!len) {
-		return;
-	}
-	if (len > 2
-	        && ((from[0] == '\'' && from[len - 1] == '\'')
-	                || (from[0] == '\"' && from[len - 1] == '\"'))) {
-		memcpy(to, from + 1, len - 2);
-		to[len - 2] = '\0';
-		return;
-	}
-	if (len == size) {
-		len--;
-	}
-	memcpy(to, from, len);
-	to[len] = '\0';
-}
-
 
 
 
 //=========================================================
 // Local Helper.
 //
+
+// The text of a SET command after the setting's name, without the white space around it, and without the quotes
+// around a quoted value. NULL if there is none.
+static char*
+set_value(const char* cmd, const char* name)
+{
+	const char* space = " \t\n\r";
+	size_t name_len = strlen(name);
+
+	// The lexer read SET, then the name, with only white space before each.
+	cmd += strspn(cmd, space);
+
+	if (strncasecmp(cmd, "SET", 3) != 0) {
+		return NULL;
+	}
+
+	cmd += 3;
+	cmd += strspn(cmd, space);
+
+	if (strncmp(cmd, name, name_len) != 0) {
+		return NULL;
+	}
+
+	cmd += name_len;
+	cmd += strspn(cmd, space);
+
+	size_t len = strlen(cmd);
+
+	while (len > 0 && strchr(space, cmd[len - 1])) {
+		len--;
+	}
+
+	if (len == 0) {
+		return NULL;
+	}
+
+	if (len >= 2 && (cmd[0] == '\'' || cmd[0] == '"') && cmd[len - 1] == cmd[0]) {
+		cmd++;
+		len -= 2;
+	}
+
+	return strndup(cmd, len);
+}
 
 static bool
 is_quoted_literal(char* s)
@@ -1007,6 +1027,7 @@ parse_module_filename(tokenizer* tknzr)
 }
 
 // Parse expressions of the form:  CAST(<ValueString> AS <TypeName>)
+// On an error, the caller prints the syntax error.
 static int
 parse_cast_expression(tokenizer* tknzr, asql_value* value)
 {
@@ -1056,8 +1077,6 @@ parse_cast_expression(tokenizer* tknzr, asql_value* value)
 	return 0;
 
 parse_error:
-	predicting_parse_error(tknzr);
-
 	if (value_str) {
 		free(value_str);
 	}
@@ -1065,6 +1084,7 @@ parse_error:
 }
 
 // Parse expressions of the form:  <TypeName>(<ValueString>)
+// On an error, the caller prints the syntax error.
 static int
 parse_type_expression(tokenizer* tknzr, asql_value* value,
                            asql_value_type_t vtype)
@@ -1098,7 +1118,6 @@ parse_type_expression(tokenizer* tknzr, asql_value* value,
 	return 0;
 
 parse_error:
-	predicting_parse_error(tknzr);
 	if (value_str) {
 		free(value_str);
 	}

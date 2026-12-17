@@ -294,6 +294,18 @@ class ConfigFileTest(unittest.TestCase):
             ("cluster_port", '[cluster]\nport = "abc"\n', "Invalid parameter value for `port` in `cluster` section."),
             ("aql_timeout", '[aql]\ntimeout = "slow"\n', "Invalid parameter value for `timeout` in `aql` section"),
             ("aql_outputtypes", "[aql]\noutputtypes = 1\n", "Invalid parameter value for `outputtypes` in `aql` section"),
+            # TOOLS-4761: a number beyond its option's range once wrapped around.
+            ("cluster_port_beyond_an_int", "[cluster]\nport = 4294967297\n",
+             "Invalid parameter value for `port` in `cluster` section."),
+            ("cluster_port_beyond_a_port", "[cluster]\nport = 65537\n",
+             "Invalid parameter value for `port` in `cluster` section."),
+            ("cluster_port_zero", "[cluster]\nport = 0\n", "Invalid parameter value for `port` in `cluster` section."),
+            ("aql_timeout_beyond_an_int", "[aql]\ntimeout = 2147483648\n",
+             "Invalid parameter value for `timeout` in `aql` section"),
+            ("aql_socket_timeout_below_an_int", "[aql]\nsocket-timeout = -2147483649\n",
+             "Invalid parameter value for `socket-timeout` in `aql` section"),
+            ("aql_threadpoolsize_beyond_an_int", "[aql]\nthreadpoolsize = 4294967300\n",
+             "Invalid parameter value for `threadpoolsize` in `aql` section"),
         ]
     )
     def test_value_of_the_wrong_type_stops(self, _, content, error):

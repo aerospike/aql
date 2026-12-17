@@ -271,7 +271,12 @@ render_ok(const char* msg, void* self)
 static void
 render_nodeid(json* self)
 {
-	fprintf(stdout, ",\n%s", spaces(self->indent));
+	// The node follows the node's entries, if it has any.
+	if (self->entries > 0) {
+		fprintf(stdout, ",");
+	}
+
+	fprintf(stdout, "\n%s", spaces(self->indent));
 
 	fprintf(stdout, "{\n%s\"node\": \"%s\"", spaces(self->indent + 1),
 			as_node_get_address_string(self->node));

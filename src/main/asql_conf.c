@@ -128,7 +128,7 @@ static struct option options[] =
 	{"tls-keyfile-password", optional_argument, 0, 1012},
 	{"threadpoolsize", required_argument, 0, 'z'},
 	{"outputmode", required_argument, 0, 'o'},
-	{"outputtypes", required_argument, 0, 'n'},
+	{"outputtypes", no_argument, 0, 'n'},
 	{"timeout", required_argument, 0, 'T'},
 	{"socket-timeout", required_argument, 0, 1013},
 	{"udfuser", required_argument, 0, 'u'},
@@ -159,8 +159,6 @@ static struct option options[] =
 //=========================================================
 // Forward Declarations.
 //
-extern void strncpy_and_strip_quotes(char* to, const char* from, size_t size);
-
 static bool print_option(uint16_t i);
 static bool set(uint16_t i, char* value);
 static char* safe_strdup(char* in, char* val);
@@ -171,7 +169,7 @@ static const char* sa_apply(asql_sa_config* sa, const char* address, const char*
 static void sa_set_cafile(asql_sa_config* sa, const char* path, const char* opt);
 
 static bool config_str(toml_table_t* curtab, const char* name, char** ptr);
-static bool config_int(toml_table_t* curtab, const char* name, int* ptr);
+static bool config_int(toml_table_t* curtab, const char* name, int* ptr, int min, int max);
 static bool config_bool(toml_table_t* curtab, const char* name, bool* ptr);
 static bool config_cluster(toml_table_t* conftab, asql_config* c, const char* instance, char errbuf[]);
 static bool config_aql(toml_table_t* conftab, asql_config* c, const char* instance, char errbuf[]);
@@ -422,7 +420,7 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 	// option string should start with '-' to avoid argv permutation
 	// we need same argv sequence in third check to support space separated optional argument value
 	while ((optcase = getopt_long(argc, argv,
-					"-OVEf:I:C:Nevh:c:p:A:U:P::z:o:n:T:u:St:i",
+					"-OVEf:I:C:Nevh:c:p:A:U:P::z:o:nT:u:St:i",
 					options, 0)) != -1) {
 		switch (optcase) {
 			case 'O':
@@ -450,7 +448,7 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 	bool read_only_conf_file = false;
 	optind = 0;
 	while ((optcase = getopt_long(argc, argv,
-					"-OVEf:I:C:Nevh:c:p:A:U:P::z:o:n:T:u:s:St:i",
+					"-OVEf:I:C:Nevh:c:p:A:U:P::z:o:nT:u:s:St:i",
 					options, 0)) != -1) {
 		switch (optcase) {
 			case 'C':
@@ -504,7 +502,7 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 	// to parse all options again
 	optind = 0;
 	while ((optcase = getopt_long(argc, argv,
-					"OVEf:I:C:NY:evh:c:p:A:U:P::z:o:n:T:u:St:i",
+					"OVEf:I:C:NY:evh:c:p:A:U:P::z:o:nT:u:St:i",
 					options, 0)) != -1) {
 		switch (optcase) {
 
@@ -976,8 +974,8 @@ option_set(asql_config* c, char* name, char* value)
 		as_config_lua lua;
 		as_config_lua_init(&lua);
 
-		strncpy_and_strip_quotes(lua.user_path, c->base.lua_userpath,
-				sizeof(lua.user_path));
+		// SET has taken the quotes off a quoted path.
+		snprintf(lua.user_path, sizeof(lua.user_path), "%s", c->base.lua_userpath);
 
 		aerospike_init_lua(&lua);
 	}
@@ -1109,7 +1107,16 @@ set(uint16_t i, char* value)
 			break;
 		}
 		case ASQL_SET_OPTION_TYPE_INT: {
-			*((int*)ptr) = (int)atol(value);
+			// The whole value must be a decimal int, or the setting keeps its value.
+			char* end;
+			errno = 0;
+			long val = strtol(value, &end, 10);
+
+			if (end == value || *end != 0 || errno != 0 || val < INT_MIN || val > INT_MAX) {
+				return false;
+			}
+
+			*((int*)ptr) = (int)val;
 			break;
 		}
 		case ASQL_SET_OPTION_TYPE_ENUM: {
@@ -1161,8 +1168,9 @@ config_str(toml_table_t* curtab, const char* name, char** ptr)
 	return false;
 }
 
+// False for a value outside [min, max], which would otherwise wrap around in the int.
 static bool
-config_int(toml_table_t* curtab, const char* name, int* ptr)
+config_int(toml_table_t* curtab, const char* name, int* ptr, int min, int max)
 {
 	const char* value = toml_raw_in(curtab, name);
 	if (! value) {
@@ -1170,8 +1178,8 @@ config_int(toml_table_t* curtab, const char* name, int* ptr)
 	}
 
 	int64_t ival;
-	if (0 == toml_rtoi(value, &ival)) {
-		*ptr = ival;
+	if (0 == toml_rtoi(value, &ival) && ival >= min && ival <= max) {
+		*ptr = (int)ival;
 		return true;
 	}
 	return false;
@@ -1225,7 +1233,7 @@ config_aql(toml_table_t* conftab, asql_config* c, const char* instance, char err
 		bool status;
 
 		if (! strcasecmp("threadpoolsize", name)) {
-			status = config_int(curtab, name, &c->base.threadpoolsize);
+			status = config_int(curtab, name, &c->base.threadpoolsize, INT_MIN, INT_MAX);
 
 		} else if (! strcasecmp("outputmode", name)) {
 			char* mode = NULL;
@@ -1250,10 +1258,10 @@ config_aql(toml_table_t* conftab, asql_config* c, const char* instance, char err
 			status = config_bool(curtab, name, &c->base.outputtypes);
 
 		} else if (! strcasecmp("timeout", name)) {
-			status = config_int(curtab, name, &c->base.timeout_ms);
+			status = config_int(curtab, name, &c->base.timeout_ms, INT_MIN, INT_MAX);
 
 		} else if (! strcasecmp("socket-timeout", name)) {
-			status = config_int(curtab, name, &c->base.socket_timeout_ms);
+			status = config_int(curtab, name, &c->base.socket_timeout_ms, INT_MIN, INT_MAX);
 
 		} else if (! strcasecmp("udfuser", name)) {
 			status = config_str(curtab, name, &c->base.lua_userpath);
@@ -1303,7 +1311,7 @@ config_cluster(toml_table_t* conftab, asql_config* c, const char* instance, char
 			status = config_bool(curtab, name, &c->base.use_services_alternate);
 
 		} else if (! strcasecmp("port", name)) {
-			status = config_int(curtab, name, &c->base.port);
+			status = config_int(curtab, name, &c->base.port, 1, 65535);
 
 		} else if (! strcasecmp("user", name)) {
 			status = config_str(curtab, name, &c->base.user);

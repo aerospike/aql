@@ -203,4 +203,5 @@ extern aerospike* g_aerospike;
 
 bool parse_and_run(asql_config* c, char* cmd);
 bool parse_and_run_colon_delim(asql_config* c, char* cmd);
+bool parse_and_run_file(asql_config* c, const char* fname);
 const char* map_enum_to_string(map_enum_string map[], int value);

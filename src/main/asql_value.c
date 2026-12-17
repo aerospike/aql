@@ -19,6 +19,8 @@
 // Includes.
 //
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <aerospike/as_bin.h>
@@ -305,83 +307,65 @@ asql_parse_value_as(char* s, asql_value* value, asql_value_type_t vtype)
 		return 0;
 	}
 
+	// A quoted value is read without its quotes, so '' is empty.
+	if (len >= 2 && (*s == '\'' || *s == '\"') && s[len - 1] == *s) {
+		s++;
+		len -= 2;
+	}
+
+	char* text = strndup(s, len);
+	int rv = 0;
+
 	switch (vtype) {
 		case ASQL_VALUE_TYPE_INT: {
-			char s0 = *s;
-			if (len > 2
-			        && ((*s == '\'' && s[len - 1] == '\'')
-			                || (*s == '\"' && s[len - 1] == '\"'))) {
-				s += 1;
+			char* end;
+			int64_t val = strtoll(text, &end, 0);
+
+			if (end == text || *end) {
+				fprintf(stderr, "Error!  Cannot cast \"%s\" to int!\n", text);
+				rv = -2;
+				break;
 			}
 
-			char* endptr = 0;
-			int64_t val = strtoll(s, &endptr, 0);
-
-			if (*endptr == 0 || *endptr == s0) {
-				value->type = AS_INTEGER;
-				value->u.i64 = val;
-			}
-			else {
-				fprintf(stdout, "Error!  Cannot cast \"%s\" to int!\n", s);
-				return -2;
-			}
+			value->type = AS_INTEGER;
+			value->u.i64 = val;
 			break;
 		}
 		case ASQL_VALUE_TYPE_FLOAT: {
-			char s0 = *s;
-			if (len > 2
-			        && ((*s == '\'' && s[len - 1] == '\'')
-			                || (*s == '\"' && s[len - 1] == '\"'))) {
-				s += 1;
+			char* end;
+			double dbl = strtod(text, &end);
+
+			if (end == text || *end) {
+				fprintf(stderr, "Error!  Cannot cast \"%s\" to float!\n", text);
+				rv = -2;
+				break;
 			}
 
-			char* endptr = 0;
-			double dbl = strtod(s, &endptr);
-
-			if (*endptr == 0 || *endptr == s0) {
-				value->type = AS_DOUBLE;
-				value->u.dbl = dbl;
-			}
-			else {
-				fprintf(stdout, "Error!  Cannot cast \"%s\" to float!\n", s);
-				return -2;
-			}
+			value->type = AS_DOUBLE;
+			value->u.dbl = dbl;
 			break;
 		}
-		case ASQL_VALUE_TYPE_BOOL:
-		{
-			char s0 = *s;
-			int bLen = len;
-			if (len > 2 && ((*s == '\'' && s[len - 1] == '\'') || (*s == '\"' && s[len - 1] == '\"')))
-			{
-				s += 1;
-				bLen -= 2;
-			}
+		case ASQL_VALUE_TYPE_BOOL: {
+			// true or false, or the start of either, or an integer, which is true unless 0.
+			char* end;
+			int64_t val = strtoll(text, &end, 0);
 
-			if (strncasecmp(s, "true", bLen) == 0) 
-			{
-				value->type = AS_BOOLEAN;
+			if (len && !strncasecmp(text, "true", len)) {
 				value->u.bol = true;
 			}
-			else if (strncasecmp(s, "false", bLen) == 0) 
-			{
-				value->type = AS_BOOLEAN;
+			else if (len && !strncasecmp(text, "false", len)) {
 				value->u.bol = false;
 			}
-
-			char *endptr = 0;
-			int64_t val = strtoll(s, &endptr, 0);
-
-			if (*endptr == 0 || *endptr == s0)
-			{
-				value->type = AS_BOOLEAN;
-				value->u.bol = (val == 0) ? false : true;
+			else if (end != text && !*end) {
+				value->u.bol = val != 0;
 			}
-			else
-			{
-				fprintf(stdout, "Error!  Cannot cast \"%s\" to bool!\n", s);
-				return -2;
+			else {
+				fprintf(stderr, "Error!  Cannot cast \"%s\" to bool!\n", text);
+				rv = -2;
+				break;
 			}
+
+			value->type = AS_BOOLEAN;
 			break;
 		}
 		case ASQL_VALUE_TYPE_GEOJSON:
@@ -389,14 +373,6 @@ asql_parse_value_as(char* s, asql_value* value, asql_value_type_t vtype)
 		case ASQL_VALUE_TYPE_LIST:
 		case ASQL_VALUE_TYPE_MAP:
 		case ASQL_VALUE_TYPE_STRING: {
-			int start = 0, end = (int)len;
-			if (len > 2
-			        && ((*s == '\'' && s[len - 1] == '\'')
-			                || (*s == '\"' && s[len - 1] == '\"'))) {
-				start++;
-				end -= 2;
-			}
-
 			if (ASQL_VALUE_TYPE_GEOJSON == vtype) {
 				value->type = AS_GEOJSON;
 			}
@@ -404,19 +380,22 @@ asql_parse_value_as(char* s, asql_value* value, asql_value_type_t vtype)
 				value->type = AS_STRING;
 			}
 
-			char* str = malloc(end + 1);
-			memcpy(str, s + start, end);
-			str[end] = 0;
-			value->u.str = str;
+			value->u.str = text;
+			text = NULL;
 			break;
 		}
 		default:
-			fprintf(stdout, "Error!  Unknown ASQL value type: %d\n", vtype);
-			return -2;
+			fprintf(stderr, "Error!  Unknown ASQL value type: %d\n", vtype);
+			rv = -2;
+			break;
 	}
 
-	// Save the ASQL-internal value type for eventual processing.
-	value->vt = vtype;
+	free(text);
 
-	return 0;
+	if (rv == 0) {
+		// Save the ASQL-internal value type for eventual processing.
+		value->vt = vtype;
+	}
+
+	return rv;
 }
