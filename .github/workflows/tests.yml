@@ -21,6 +21,9 @@ jobs:
           # Only the suites that start a Community Edition server, on each supported Database version.
           # Drop a version when it reaches end of life:
           # https://aerospike.com/docs/database/reference/platform-support/
+          # 7.2 reached end of life on October 6, 2026, but is informally supported until April 2027.
+          - server: "7.2"
+            target: test-server
           - server: "8.0"
             target: test-server
           - server: "8.1"
