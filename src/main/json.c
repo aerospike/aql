@@ -44,6 +44,12 @@ typedef struct each_bin_data_s {
 	json_t* obj;
 } each_bin_data;
 
+// A map's entries as a JSON object, until two keys get the same name.
+typedef struct map_json_s {
+	json_t* obj;
+	bool collided;
+} map_json;
+
 
 //==========================================================
 // Forward Declarations.
@@ -59,10 +65,18 @@ static as_val* json_to_val(json_t* j);
 
 static json_t* val_to_json_t(const as_val* val);
 
+static char* key_name(const as_val* key);
+static bool add_named_entry(map_json* data, const as_val* key, const as_val* val);
+static json_t* pair_to_json_t(const as_val* key, const as_val* val);
+static json_t* map_to_json_t(const as_map* map);
+static json_t* pairs_to_json_t(as_list* list);
+
 static bool each_bin(const char* name, const as_val* val, void* udata);
 static bool each_map_entry(const as_val* key, const as_val* val, void* udata);
+static bool each_map_entry_as_pair(const as_val* key, const as_val* val, void* udata);
 static bool each_list_entry_as_val(as_val* val, void* udata);
 static bool each_list_entry_as_pair(as_val* val, void* udata);
+static bool each_list_entry_as_json_pair(as_val* val, void* udata);
 
 static int json_print_callback(const char* buffer, size_t size, void* udata);
 static void json_print_obj(json_t* obj, int indent);
@@ -388,10 +402,104 @@ each_bin(const char* name, const as_val* val, void* udata)
 	return true;
 }
 
+// The name a map key gets in a JSON object, which the caller frees. JSON names are strings, so a string key is
+// used as it is, and any other key as aql prints it: an integer in decimal, bytes in hex as aql prints a bytes
+// value, and so on. NULL if out of memory.
+static char*
+key_name(const as_val* key)
+{
+	if (key == NULL || key->count == 0) {
+		return strdup("null");
+	}
+
+	if (as_val_type(key) == AS_STRING) {
+		const char* str = as_string_get((as_string*)key);
+		return strdup(str ? str : "");
+	}
+
+	return as_val_tostring(key);
+}
+
+// Adds an entry under its key's name. False if another key already has that name, such as 7 and "7".
+static bool
+add_named_entry(map_json* data, const as_val* key, const as_val* val)
+{
+	char* name = key_name(key);
+
+	if (name == NULL || json_object_get(data->obj, name) != NULL) {
+		free(name);
+		data->collided = true;
+		return false;
+	}
+
+	json_object_set_new(data->obj, name, val_to_json_t(val));
+	free(name);
+	return true;
+}
+
+static json_t*
+pair_to_json_t(const as_val* key, const as_val* val)
+{
+	json_t* pair = json_array();
+
+	json_array_append_new(pair, val_to_json_t(key));
+	json_array_append_new(pair, val_to_json_t(val));
+	return pair;
+}
+
+// A map as a JSON object, with each key named by key_name(). If two keys get the same name, the map is an array
+// of [key, value] pairs instead, which keeps both.
+static json_t*
+map_to_json_t(const as_map* map)
+{
+	map_json data = { .obj = json_object(), .collided = false };
+
+	as_map_foreach(map, each_map_entry, &data);
+
+	if (! data.collided) {
+		return data.obj;
+	}
+
+	json_decref(data.obj);
+
+	json_t* pairs = json_array();
+
+	as_map_foreach(map, each_map_entry_as_pair, pairs);
+	return pairs;
+}
+
+// A list of as_pairs, such as info output, as a JSON object, or as an array of [key, value] pairs if two keys
+// get the same name.
+static json_t*
+pairs_to_json_t(as_list* list)
+{
+	map_json data = { .obj = json_object(), .collided = false };
+
+	as_list_foreach(list, each_list_entry_as_pair, &data);
+
+	if (! data.collided) {
+		return data.obj;
+	}
+
+	json_decref(data.obj);
+
+	json_t* pairs = json_array();
+
+	as_list_foreach(list, each_list_entry_as_json_pair, pairs);
+	return pairs;
+}
+
 static bool
 each_map_entry(const as_val* key, const as_val* val, void* udata)
 {
-	return each_bin(as_string_get(as_string_fromval(key)), val, udata);
+	return add_named_entry((map_json*)udata, key, val);
+}
+
+static bool
+each_map_entry_as_pair(const as_val* key, const as_val* val, void* udata)
+{
+	json_array_append_new((json_t*)udata, pair_to_json_t(key, val));
+	return true;
 }
 
 static bool
@@ -441,11 +549,8 @@ val_to_json_t(const as_val* val)
 				                obj_value);
 			}
 				break;
-			case AS_MAP: {
-				obj_value = json_object();
-				each_bin_data udata = { .obj = obj_value };
-				as_map_foreach((as_map*)val, each_map_entry, &udata);
-			}
+			case AS_MAP:
+				obj_value = map_to_json_t((as_map*)val);
 				break;
 			case AS_REC: {
 				obj_value = json_object();
@@ -472,7 +577,24 @@ each_list_entry_as_pair(as_val* val, void* udata)
 {
 	// we assume as_list are lists of as_pairs for for root aql output
 	as_pair* pair = as_pair_fromval(val);
-	return each_bin(as_string_get(as_string_fromval(pair->_1)), pair->_2, udata);
+
+	if (pair == NULL) {
+		return true;
+	}
+
+	return add_named_entry((map_json*)udata, pair->_1, pair->_2);
+}
+
+static bool
+each_list_entry_as_json_pair(as_val* val, void* udata)
+{
+	as_pair* pair = as_pair_fromval(val);
+
+	if (pair != NULL) {
+		json_array_append_new((json_t*)udata, pair_to_json_t(pair->_1, pair->_2));
+	}
+
+	return true;
 }
 
 static void
@@ -503,9 +625,7 @@ json_print_as_list(as_list* list, int indent)
 	uint16_t size = as_list_size(list);
 	if (size > 0) {
 		// we assume as_list are lists of as_pairs so this is a json_object rather than json_array
-		json_t* obj = json_object();
-		each_bin_data udata = { .obj = obj };
-		as_list_foreach(list, each_list_entry_as_pair, &udata);
+		json_t* obj = pairs_to_json_t(list);
 		fprintf(stdout, "\n");
 		json_print_obj(obj, indent);
 		json_decref(obj);
