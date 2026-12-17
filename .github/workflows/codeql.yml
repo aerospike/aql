@@ -13,10 +13,11 @@ name: "CodeQL"
 
 on:
   push:
-    branches: [ "main" ]
+    # Release branches, such as release-9.4.0, take PRs as main does.
+    branches: [ "main", "release-*" ]
   pull_request:
     # The branches below must be a subset of the branches above
-    branches: [ "main" ]
+    branches: [ "main", "release-*" ]
 jobs:
   analyze:
     name: Analyze
