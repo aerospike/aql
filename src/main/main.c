@@ -21,6 +21,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,6 +56,8 @@
 #define ASQL_HISTORY_FILE ".aql_history"
 #define ASQL_HISTORY_MAXLINES 1000
 #define TLS_KEYFILE_PASSWORD_MAX_LEN 1024
+// A larger file isn't a CA file, and could be /dev/zero.
+#define SA_CA_FILE_MAX (1024 * 1024)
 #define PASSWORD_WHITESPACE " \t\n\v\f\r"
 
 typedef struct sa_log_format_s {
@@ -209,11 +212,30 @@ main(int argc, char** argv)
 // Local API.
 //
 
+// Sets path to ~/.aql_history. False without HOME, since printf would turn a NULL HOME into "(null)", a path in
+// the current directory, or if HOME is too long, rather than write to a path cut short.
+static bool
+history_path(char* path, size_t size)
+{
+	const char* home = getenv("HOME");
+
+	if (! home || home[0] == 0) {
+		return false;
+	}
+
+	int len = snprintf(path, size, "%s/%s", home, ASQL_HISTORY_FILE);
+	return len >= 0 && (size_t)len < size;
+}
+
 static void
 write_cmd_history()
 {
-	char hist_fname[128];
-	snprintf(hist_fname, 127, "%s/%s", getenv("HOME"), ASQL_HISTORY_FILE);
+	char hist_fname[PATH_MAX];
+
+	if (! history_path(hist_fname, sizeof(hist_fname))) {
+		return;
+	}
+
 	int ret = write_history(hist_fname);
 	if (ret) {
 		as_log_info("History Not logged Error : %d", ret)
@@ -223,8 +245,12 @@ write_cmd_history()
 static void
 read_cmd_history()
 {
-	char hist_fname[128];
-	snprintf(hist_fname, 127, "%s/%s", getenv("HOME"), ASQL_HISTORY_FILE);
+	char hist_fname[PATH_MAX];
+
+	if (! history_path(hist_fname, sizeof(hist_fname))) {
+		return;
+	}
+
 	history_truncate_file(hist_fname, ASQL_HISTORY_MAXLINES);
 	read_history(hist_fname);
 }
@@ -280,9 +306,9 @@ asql_init(asql_config* c)
 	as_config config;
 	as_config_init(&config);
 
+	// With --instance, no host is set unless its cluster section sets one.
 	if (! c->base.host) {
-		fprintf(stderr, "Error -1: Not able to connect any cluster with %s\n",
-				c->base.host);
+		fprintf(stderr, "Error -1: Not able to connect any cluster with no host set\n");
 		return false;
 	}
 
@@ -322,6 +348,10 @@ asql_init(asql_config* c)
 			printf("Invalid password for user name `%s`\n", c->base.user);
 			return false;
 		}
+
+		// The client has its own copy now.
+		password_free(c->base.password);
+		c->base.password = NULL;
 	}
 	else if (! pki && password_has_source(c->base.password)) {
 		fprintf(stderr, "Warning: %s: ignored because no user is set\n", password_opt);
@@ -375,6 +405,9 @@ asql_init(asql_config* c)
 	memcpy(&config.tls, &c->base.tls, sizeof(as_config_tls));
 
 	aerospike_init(g_aerospike, &config);
+
+	// aerospike_init() copied it.
+	wipe(config.password, sizeof(config.password));
 
 	if (c->base.verbose) {
 		as_log_set_level(AS_LOG_LEVEL_DEBUG);
@@ -464,6 +497,16 @@ client_log_cb(as_log_level level, const char* func, const char* file,
 	return true;
 }
 
+// Frees a buffer of size bytes that held a password, wiping it first.
+static void
+wipe_free(char* buf, size_t size)
+{
+	if (buf) {
+		wipe(buf, size);
+		free(buf);
+	}
+}
+
 static char*
 password_env(const char* opt, const char* var)
 {
@@ -485,8 +528,9 @@ password_env(const char* opt, const char* var)
 	return copy;
 }
 
+// Reads the Secret Agent's CA file, which must be at most SA_CA_FILE_MAX bytes.
 static char*
-read_file(const char* opt, const char* path, size_t* len_r)
+read_ca_file(const char* opt, const char* path)
 {
 	FILE* fh = fopen(path, "r");
 
@@ -496,20 +540,16 @@ read_file(const char* opt, const char* path, size_t* len_r)
 		return NULL;
 	}
 
-	size_t cap = 256;
-	size_t len = 0;
-	char* buf = malloc(cap);
-	size_t n;
+	// One byte more than the limit, to see that a file is over it.
+	char* buf = malloc(SA_CA_FILE_MAX + 2);
 
-	while ((n = fread(buf + len, 1, cap - len - 1, fh)) != 0) {
-		len += n;
-
-		if (len == cap - 1) {
-			cap *= 2;
-			buf = realloc(buf, cap);
-		}
+	if (buf == NULL) {
+		fprintf(stderr, "%s: out of memory reading file %s\n", opt, path);
+		fclose(fh);
+		return NULL;
 	}
 
+	size_t len = fread(buf, 1, SA_CA_FILE_MAX + 1, fh);
 	bool failed = ferror(fh) != 0;
 	int err = errno;
 
@@ -522,8 +562,14 @@ read_file(const char* opt, const char* path, size_t* len_r)
 		return NULL;
 	}
 
+	if (len > SA_CA_FILE_MAX) {
+		fprintf(stderr, "%s: CA file %s is larger than %d bytes\n", opt, path,
+				SA_CA_FILE_MAX);
+		free(buf);
+		return NULL;
+	}
+
 	buf[len] = 0;
-	*len_r = len;
 	return buf;
 }
 
@@ -569,13 +615,13 @@ password_file(const char* opt, const char* path, size_t max_len, bool first_line
 	if (failed) {
 		fprintf(stderr, "%s: cannot read file %s: %s\n", opt, path,
 				strerror(err));
-		free(pw);
+		wipe_free(pw, cap + 1);
 		return NULL;
 	}
 
 	if (c == 0) {
 		fprintf(stderr, "%s: file %s contains a NUL byte\n", opt, path);
-		free(pw);
+		wipe_free(pw, cap + 1);
 		return NULL;
 	}
 
@@ -592,7 +638,7 @@ password_file(const char* opt, const char* path, size_t max_len, bool first_line
 	if (len == 0) {
 		fprintf(stderr, "%s: password from %sfile %s is empty\n", opt,
 				first_line && c != EOF ? "first line of " : "", path);
-		free(pw);
+		wipe_free(pw, cap + 1);
 		return NULL;
 	}
 
@@ -602,7 +648,8 @@ password_file(const char* opt, const char* path, size_t max_len, bool first_line
 static char*
 password_b64(const char* opt, const char* in, const char* what, const char* name)
 {
-	char* pw = malloc(strlen(in) + 1);
+	size_t size = strlen(in) + 1;
+	char* pw = malloc(size);
 
 	if (pw == NULL) {
 		fprintf(stderr, "%s: out of memory decoding %s%s\n", opt, what, name);
@@ -622,14 +669,14 @@ password_b64(const char* opt, const char* in, const char* what, const char* name
 
 	if (len != 0 && ! cf_b64_validate_and_decode_in_place((uint8_t*)pw, len, &pw_len)) {
 		fprintf(stderr, "%s: invalid base64 in %s%s\n", opt, what, name);
-		free(pw);
+		wipe_free(pw, size);
 		return NULL;
 	}
 
 	if (memchr(pw, 0, pw_len) != NULL) {
 		fprintf(stderr, "%s: %s%s decodes to a value containing a NUL byte\n",
 				opt, what, name);
-		free(pw);
+		wipe_free(pw, size);
 		return NULL;
 	}
 
@@ -637,7 +684,8 @@ password_b64(const char* opt, const char* in, const char* what, const char* name
 		pw_len--;
 	}
 
-	pw[pw_len] = 0;
+	// Past the value is the end of the base64, which password_free() wouldn't reach.
+	wipe(pw + pw_len, size - pw_len);
 
 	if (pw_len == 0) {
 		fprintf(stderr, "%s: password from %s%s is empty\n", opt, what, name);
@@ -656,7 +704,7 @@ password_fit(const char* opt, char* pw, size_t max_len, const char* what, const 
 	}
 
 	fprintf(stderr, "%s: %s%s is longer than %zu bytes\n", opt, what, name, max_len);
-	free(pw);
+	password_free(pw);
 	return NULL;
 }
 
@@ -712,6 +760,14 @@ sa_err_str(sa_err err)
 static char*
 password_secret(const asql_sa_config* sa, const char* opt, const char* path)
 {
+	// The agent's address or CA file may have been in that file, and without them the password could go to
+	// another agent, or without TLS.
+	if (sa->skipped_file) {
+		fprintf(stderr, "%s: not asking the secret agent for %s, because config file %s was skipped\n", opt,
+				path, sa->skipped_file);
+		return NULL;
+	}
+
 	sa_cfg cfg;
 	sa_cfg_init(&cfg);
 	cfg.addr = sa->host;
@@ -719,9 +775,7 @@ password_secret(const asql_sa_config* sa, const char* opt, const char* path)
 	cfg.timeout = sa->timeout_ms;
 
 	if (sa->cafile) {
-		size_t ca_len;
-
-		if ((cfg.tls.ca_string = read_file(sa->cafile_opt, sa->cafile, &ca_len)) == NULL) {
+		if ((cfg.tls.ca_string = read_ca_file(sa->cafile_opt, sa->cafile)) == NULL) {
 			return NULL;
 		}
 
@@ -748,13 +802,25 @@ password_secret(const asql_sa_config* sa, const char* opt, const char* path)
 		fprintf(stderr, "%s: secret agent returned %s for %s\n", opt,
 				len == 0 ? "an empty value" : "a value containing a NUL byte",
 				path);
-		free(buf);
+		wipe_free((char*)buf, len);
 		return NULL;
 	}
 
-	// The library leaves one spare byte past the value.
-	buf[len] = 0;
-	return (char*)buf;
+	// A copy, since the library doesn't promise a byte past the value for the NUL.
+	char* pw = malloc(len + 1);
+
+	if (pw != NULL) {
+		memcpy(pw, buf, len);
+		pw[len] = 0;
+	}
+
+	wipe_free((char*)buf, len);
+
+	if (pw == NULL) {
+		fprintf(stderr, "%s: out of memory reading %s\n", opt, path);
+	}
+
+	return pw;
 }
 
 static bool
@@ -779,15 +845,18 @@ password_has_source(const char* value)
 static void
 password_trim(char* pw)
 {
+	size_t total = strlen(pw);
 	size_t start = strspn(pw, PASSWORD_WHITESPACE);
-	size_t len = strlen(pw + start);
+	size_t len = total - start;
 
 	while (len != 0 && strchr(PASSWORD_WHITESPACE, pw[start + len - 1]) != NULL) {
 		len--;
 	}
 
 	memmove(pw, pw + start, len);
-	pw[len] = 0;
+
+	// Past the end is the end of the password before it moved, which password_free() wouldn't reach.
+	wipe(pw + len, total - len);
 }
 
 static void
@@ -825,7 +894,24 @@ password_prompt(const char* opt, const char* prompt, size_t max_len, bool* cut_o
 
 	if (tty >= 0) {
 		close(tty);
-		return strdup(getpass(prompt));
+
+		char* typed = getpass(prompt);
+
+		if (typed == NULL) {
+			fprintf(stderr, "%s: cannot read the password from the terminal: %s\n", opt, strerror(errno));
+			return NULL;
+		}
+
+		char* pw = strdup(typed);
+
+		// getpass() keeps it in a static buffer.
+		wipe(typed, strlen(typed));
+
+		if (pw == NULL) {
+			fprintf(stderr, "%s: out of memory reading the terminal\n", opt);
+		}
+
+		return pw;
 	}
 
 	size_t cap = max_len + 3;
@@ -895,14 +981,14 @@ password_prompt(const char* opt, const char* prompt, size_t max_len, bool* cut_o
 
 		if (s_password_signal != 0) {
 			raise(s_password_signal);
-			free(pw);
+			wipe_free(pw, cap + 1);
 			return NULL;
 		}
 	}
 
 	if (memchr(pw, 0, len) != NULL) {
 		fprintf(stderr, "%s: password from stdin contains a NUL byte\n", opt);
-		free(pw);
+		wipe_free(pw, cap + 1);
 		return NULL;
 	}
 
@@ -957,7 +1043,7 @@ read_password(const asql_sa_config* sa, const char* opt, char** ptr, size_t max_
 		}
 
 		pw = password_b64(opt, b64, "environment variable ", var);
-		free(b64);
+		password_free(b64);
 
 		if (pw == NULL ||
 				(pw = password_fit(opt, pw, max_len, "decoded value from environment variable ", var)) == NULL) {
@@ -993,7 +1079,7 @@ read_password(const asql_sa_config* sa, const char* opt, char** ptr, size_t max_
 		return password_literal_fits(opt, value, max_len);
 	}
 
-	free(*ptr);
+	password_free(*ptr);
 	*ptr = pw;
 	return true;
 }

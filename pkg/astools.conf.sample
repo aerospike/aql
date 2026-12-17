@@ -114,7 +114,9 @@
 # Used by asadm, aql and asconfig, and by the standalone asbackup and
 # asrestore, to fetch values given as "secrets:<resource>:<key>". With
 # --instance, a [secret-agent_<instance>] section in the same file replaces
-# this one if it exists.
+# this one if it exists. None of this section's keys carry over, so repeat
+# each one the instance needs, sa-ca-file above all: without it the request
+# goes to the agent without TLS.
 #
 # Keys merge one at a time across config files, and a later file wins. A later
 # sa-address still uses an earlier file's sa-ca-file, and a later

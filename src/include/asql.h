@@ -86,6 +86,8 @@ typedef struct asql_sa_config {
 	char* cafile;
 	char* cafile_opt;
 	bool section_rejected;
+	// The first file skipped in an include directory. It may have held this section.
+	char* skipped_file;
 } asql_sa_config;
 
 typedef struct asql_base_config {

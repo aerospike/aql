@@ -24,6 +24,50 @@ function assert_dynamic_deps() {
 	return $fail
 }
 
+# Fails unless aql is position independent, resolves and write-protects its
+# relocations at startup, and has stack protection and FORTIFY_SOURCE checks,
+# in its own code and in the C client's.
+function assert_hardening() {
+	local platform="$(uname -s)-$(uname -m)"
+	local bin="target/$platform/bin/aql"
+	local header segments dynamic symbols client fail=0
+
+	header=$(readelf -hW "$bin")
+	segments=$(readelf -lW "$bin")
+	dynamic=$(readelf -dW "$bin")
+	symbols=$(readelf --dyn-syms -W "$bin")
+
+	if ! grep -qE 'Type: +DYN' <<<"$header"; then
+		echo "aql isn't a position-independent executable" >&2
+		fail=1
+	fi
+	if ! grep -q GNU_RELRO <<<"$segments" || ! grep -qE 'BIND_NOW|Flags:.* NOW' <<<"$dynamic"; then
+		echo "aql isn't linked with full RELRO" >&2
+		fail=1
+	fi
+	if ! grep -q __stack_chk_fail <<<"$symbols"; then
+		echo "aql has no stack protection" >&2
+		fail=1
+	fi
+	if ! grep -qE '__[a-z]+_chk' <<<"$(grep -v __stack_chk_fail <<<"$symbols")"; then
+		echo "aql isn't built with FORTIFY_SOURCE" >&2
+		fail=1
+	fi
+
+	# The binary's symbols can't show which objects have the checks, so look at
+	# the client's library.
+	client=$(nm -u "modules/c-client/target/$platform/lib/libaerospike.a" 2>/dev/null)
+	if ! grep -q __stack_chk_fail <<<"$client"; then
+		echo "the C client has no stack protection" >&2
+		fail=1
+	fi
+	if ! grep -qE '__[a-z]+_chk$' <<<"$(grep -v __stack_chk_fail <<<"$client")"; then
+		echo "the C client isn't built with FORTIFY_SOURCE" >&2
+		fail=1
+	fi
+	return $fail
+}
+
 function build_packages() {
 	if [ "${ENV_DISTRO:-}" = "" ]; then
 		echo "ENV_DISTRO is not set" >&2
@@ -41,6 +85,7 @@ function build_packages() {
 	make
 
 	assert_dynamic_deps
+	assert_hardening
 
 	echo "build_package.sh version: ${VERSION}"
 
