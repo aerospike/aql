@@ -100,6 +100,15 @@ class ShowTest(unittest.TestCase):
         """Every supported server is 7.0 or later, which removed the bins info command."""
         self.assertIn("Bins command not supported on server version >= 7.0.0.0", aql("show bins"))
 
+    @parameterized.expand([("modules", "show modules"), ("indexes", "show indexes")])
+    def test_an_empty_list_in_json(self, _, command):
+        """Nothing in this suite registers a module, and IndexQueryTest, which creates indexes, runs after this. With
+        nothing to list, the node is the list's only entry, with no comma before it (TOOLS-4761)."""
+        entries, status = utils.json_documents(aql(command, ["-o", "json"]))[-1]
+
+        self.assertEqual([list(entry) for entry in entries], [["node"]])
+        self.assertEqual(status, [{"Status": 0}])
+
 
 class TypedValueTest(unittest.TestCase):
     @parameterized.expand(
@@ -112,11 +121,15 @@ class TypedValueTest(unittest.TestCase):
             ("real", "REAL(2.5)", 2.5),
             ("bool", "BOOL(1)", True),
             ("cast_as_bool", "CAST(0 AS BOOL)", False),
+            ("bool_true", "BOOL(true)", True),
+            ("bool_quoted_true", "BOOL('true')", True),
+            ("cast_quoted_false_as_bool", "CAST('false' AS BOOL)", False),
             ("string", "STRING(77)", "77"),
             ("char", "CHAR(7)", "7"),
             ("text", "TEXT('t')", "t"),
             ("varchar", "VARCHAR(8)", "8"),
             ("cast_as_string", "CAST(7 AS STRING)", "7"),
+            ("empty_string", "STRING('')", ""),
             ("json", 'JSON(\'{"a": 1.2, "b": [1, 2, 3], "c": true}\')', {"a": 1.2, "b": [1, 2, 3], "c": True}),
             ("list", 'LIST(\'[1, "two", 3]\')', [1, "two", 3]),
             ("map", 'MAP(\'{"a": 1, "b": 2}\')', {"a": 1, "b": 2}),
@@ -143,6 +156,10 @@ class TypedValueTest(unittest.TestCase):
             ("int", "INT('42abc')", "Cannot cast"),
             ("float", "FLOAT('1.5x')", "Cannot cast"),
             ("bool", "BOOL('maybe')", "Cannot cast"),
+            ("empty_int", "INT('')", "Cannot cast"),
+            ("cast_empty_as_int", "CAST('' AS INT)", "Cannot cast"),
+            ("empty_float", 'FLOAT("")', "Cannot cast"),
+            ("empty_bool", "BOOL('')", "Cannot cast"),
             ("unknown_type", "CAST('1' AS NOSUCH)", "Unsupported command format"),
             ("geojson", "GEOJSON('not json')", "Error: (160)"),
         ]
@@ -152,6 +169,15 @@ class TypedValueTest(unittest.TestCase):
 
         self.assertIn(error, out)
         self.assertIsNone(stored("typed", "bad-" + name))
+
+    def test_a_refused_cast_is_one_error_on_stderr(self):
+        out = utils.run_aql(SERVER + ["-c", "insert into test.typed (PK, v) values ('bad-cast', INT('abc'))"], timeout=60)
+        stdout, stderr = out.stdout.decode(), out.stderr.decode()
+
+        self.assertIn('Cannot cast "abc" to int!', stderr)
+        self.assertNotIn("Cannot cast", stdout)
+        self.assertEqual(stderr.count("Unsupported command format"), 1, stderr)
+        self.assertIsNone(stored("typed", "bad-cast"))
 
     def test_select_shows_the_types(self):
         aql("insert into test.shown (PK, l, m) values ('k', LIST('[1, \"two\"]'), MAP('{\"a\": 1}'))")
@@ -252,6 +278,43 @@ class SettingTest(unittest.TestCase):
         self.assertEqual(out.count("{} = {}\n".format(name.upper(), default)), 3, out)
         self.assertEqual(out.count("{} = {}\n".format(name.upper(), value)), 2, out)
 
+    @parameterized.expand(
+        [
+            ("unquoted", "/tmp/aql-udf/lua", "/tmp/aql-udf/lua"),
+            ("single_quoted", "'/tmp/aql udf'", "/tmp/aql udf"),
+            ("double_quoted", '"/tmp/aql-udf"', "/tmp/aql-udf"),
+            ("characters_the_lexer_refuses", "/tmp/c++/~udf", "/tmp/c++/~udf"),
+        ]
+    )
+    def test_set_lua_userpath(self, _, value, path):
+        """The path is read whole, though the lexer splits it at each slash, and without its quotes (TOOLS-4761)."""
+        out = aql("set lua_userpath {}; get lua_userpath".format(value))
+        self.assertEqual(out.count("LUA_USERPATH = {}\n".format(path)), 2, out)
+
+    @parameterized.expand(
+        [
+            ("timeout", "abc"),
+            ("timeout", "25x"),
+            ("timeout", "2147483648"),
+            ("socket_timeout", "abc"),
+            ("socket_timeout", "-2147483649"),
+            ("record_ttl", "abc"),
+            ("record_ttl", "1.5"),
+            ("scan_records_per_second", "abc"),
+            ("scan_records_per_second", "100 200"),
+        ]
+    )
+    def test_set_refuses_a_value_that_is_not_an_int(self, name, value):
+        """The setting keeps its value (TOOLS-4761)."""
+        out = aql("set {0} 2500; set {0} {1}; get {0}".format(name, value))
+
+        self.assertIn("Unsupported command format", out)
+        self.assertEqual(out.count("{} = 2500\n".format(name.upper())), 2, out)
+
+    def test_set_takes_a_negative_int(self):
+        out = aql("set record_ttl -1; get record_ttl")
+        self.assertEqual(out.count("RECORD_TTL = -1\n"), 2, out)
+
     @parameterized.expand([("get", "get nosuch"), ("set", "set nosuch 1"), ("reset", "reset nosuch")])
     def test_unknown_setting(self, _, command):
         self.assertIn("Unsupported command format", aql(command))
@@ -308,8 +371,8 @@ class CommandFileTest(unittest.TestCase):
         cls.dir = tempfile.mkdtemp()
         cls.addClassCleanup(shutil.rmtree, cls.dir)
 
-    def command_file(self, key: str) -> str:
-        path = os.path.join(self.dir, key + ".aql")
+    def command_file(self, key: str, name: str = None) -> str:
+        path = os.path.join(self.dir, (name or key) + ".aql")
 
         with open(path, "w") as f:
             f.write("insert into test.files (PK, a) values ('{0}', 1)\n-- a comment\n\n"
@@ -341,14 +404,33 @@ class CommandFileTest(unittest.TestCase):
         missing = os.path.join(self.dir, "missing.aql")
         out = utils.run_aql(SERVER + ["-f", missing], timeout=60)
 
-        self.assertIn("Error: cannot open file {} : No such file or directory".format(missing),
-                      out.stdout.decode() + out.stderr.decode())
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("Error: cannot open file {} : No such file or directory".format(missing), out.stderr.decode())
+
+    def test_file_option_with_a_quote_in_the_name(self):
+        """-f once ran the file through a RUN command, whose quotes such a name broke."""
+        path = self.command_file("quoted", "it's")
+        out = utils.run_aql(SERVER + ["-f", path], timeout=60)
+
+        self.assertEqual(out.returncode, 0)
+        self.assert_ran(out.stdout.decode(), "quoted")
 
 
 class OutputModeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         utils.as_client.put((NS, "output", "r1"), {"a": 1, "l": [1, 2]})
+
+    @parameterized.expand([("short", "-n"), ("long", "--outputtypes")])
+    def test_option_without_types(self, _, opt):
+        """The option takes no argument, so the -c after it is still the command (TOOLS-4761)."""
+        out = utils.run_aql(SERVER + [opt, "-c", "select * from test.output where pk = 'r1'"], timeout=60,
+                            stdin=subprocess.DEVNULL)
+        text = out.stdout.decode()
+
+        self.assertIn("[1, 2]", text)
+        self.assertNotIn("LIST(", text)
+        self.assertIn("1 row in set", text)
 
     def test_mute_hides_rows(self):
         out = aql("select * from test.output where pk = 'r1'; insert into test.output (PK, a) values ('m1', 2)",
@@ -514,3 +596,10 @@ class ConfigFileOptionTest(unittest.TestCase):
 
         self.assertIn("TIMEOUT = 777\n", out)
         self.assertIn("OUTPUT = MUTE\n", out)
+
+    def test_port_beyond_an_int_is_refused(self):
+        """2^32 + 10000 once wrapped around to the server's port 10000 (TOOLS-4761)."""
+        out = self.run_with('[cluster]\nhost = "{}"\nport = {}\n'.format(utils.SERVER_IP, 2**32 + utils.PORT))
+
+        self.assertIn("Invalid parameter value for `port` in `cluster` section.", out)
+        self.assertNotIn("TIMEOUT = ", out)

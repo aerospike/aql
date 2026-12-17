@@ -95,7 +95,6 @@ renderer* g_renderer = &table_renderer;
 //
 
 static void do_single(asql_config* c, char* cmd);
-static void do_file(asql_config* c, char* fname);
 static void do_prompt(asql_config* c);
 
 static bool asql_init(asql_config* c);
@@ -189,11 +188,15 @@ main(int argc, char** argv)
 		return -1;
 	}
 
+	int rv = 0;
+
 	if (cmd) {
 		do_single(g_config, cmd);
 	}
 	else if (fname) {
-		do_file(g_config, fname);
+		if (! parse_and_run_file(g_config, fname)) {
+			rv = -1;
+		}
 	}
 	else {
 		print_version();
@@ -204,7 +207,7 @@ main(int argc, char** argv)
 	config_free(&conf);
 
 	asql_shutdown(g_config);
-	return 0;
+	return rv;
 }
 
 
@@ -260,15 +263,6 @@ do_single(asql_config* c, char* cmd)
 {
 	c->base.echo = true;
 	parse_and_run_colon_delim(c, cmd);
-}
-
-static void
-do_file(asql_config* c, char* fname)
-{
-	char* cmd = malloc(snprintf(NULL, 0, "RUN '%s'", fname) + 1);
-	sprintf(cmd, "RUN '%s'", fname);
-	parse_and_run(c, cmd);
-	free(cmd);
 }
 
 static void
