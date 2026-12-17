@@ -72,6 +72,14 @@ export FEATKEY=$(base64 < /path/to/features.conf)
 pipenv run pytest --disable-warnings test/secret_agent_server_test.py
 ```
 
+### Running the tests against another server version
+
+The suites that start a Community Edition server use `aerospike/aerospike-server:latest`. Set `AEROSPIKE_VERSION` to another tag of that image to test against it. `make test-server` runs only those suites:
+```
+AEROSPIKE_VERSION=8.1 make test-server
+```
+CI runs `make test` against `latest`, and `make test-server` against each supported Database version.
+
 ### Running the FIPS tests
 ```
 export FEATKEY=$(base64 < /path/to/features.conf)

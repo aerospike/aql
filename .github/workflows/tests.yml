@@ -8,7 +8,25 @@ on:
 
 jobs:
   e2e-tests:
+    name: E2E (server ${{ matrix.server }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Every suite. The Community Edition server is the newest release; the Enterprise Edition
+          # suites (Secret Agent, TLS) pin their own image.
+          - server: latest
+            target: test
+          # Only the suites that start a Community Edition server, on each supported Database version.
+          # Drop a version when it reaches end of life:
+          # https://aerospike.com/docs/database/reference/platform-support/
+          - server: "8.0"
+            target: test-server
+          - server: "8.1"
+            target: test-server
+          - server: "8.2"
+            target: test-server
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
@@ -46,7 +64,10 @@ jobs:
       - name: Install test dependencies
         run: make init
 
-      - name: Build and run E2E tests
+      - name: Build and run E2E tests (make ${{ matrix.target }})
         env:
-          FEATKEY: ${{ secrets.FEAT_KEY_B64 }}
-        run: make test
+          AEROSPIKE_VERSION: ${{ matrix.server }}
+          MAKE_TARGET: ${{ matrix.target }}
+          # Only the Enterprise Edition suites, which run in make test, use the feature key.
+          FEATKEY: ${{ matrix.target == 'test' && secrets.FEAT_KEY_B64 || '' }}
+        run: make "$MAKE_TARGET"
