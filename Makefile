@@ -47,9 +47,20 @@ endif
 
 INCLUDES = $(DIR_INCLUDE:%=-I%) 
 
-CFLAGS = -std=gnu11 -O0 -fno-common -fno-strict-aliasing -fPIC -Wall $(AS_CFLAGS) -DMARCH_$(ARCH) -D_FILE_OFFSET_BITS=64 -D_REENTRANT -D_GNU_SOURCE
+# Not every distro's compiler turns these on by itself: EL's, Amazon Linux's and
+# Debian's don't. They apply to the libraries built here too, since they parse
+# what the server, the Secret Agent and the config files send. _FORTIFY_SOURCE
+# needs optimization. build_package.sh checks the binary for them.
+HARDENING_CFLAGS = -fstack-protector-strong -D_FORTIFY_SOURCE=2
+ifneq ($(OS),Darwin)
+  HARDENING_LDFLAGS = -pie -Wl,-z,relro,-z,now
+endif
+
+CFLAGS = -std=gnu11 -O2 -fno-common -fno-strict-aliasing -fPIC -Wall $(AS_CFLAGS) -DMARCH_$(ARCH) -D_FILE_OFFSET_BITS=64 -D_REENTRANT -D_GNU_SOURCE
+CFLAGS += $(HARDENING_CFLAGS)
 CFLAGS += $(INCLUDES) -I$(JANSSON_PATH)/src -I$(TOML_PATH)/
 CFLAGS += -I$(SECRET_CLIENT_PATH)/src/include -I$(OPENSSL_INCLUDE)
+LDFLAGS += $(HARDENING_LDFLAGS)
 
 LIBRARIES += -L/usr/local/lib
 
@@ -204,14 +215,14 @@ OBJECTS += renderer/table.o
 OBJECTS += renderer/no_renderer.o
 OBJECTS += renderer/raw_renderer.o
 $(info ${OBJECTS})
-aql: $(call objects, $(OBJECTS)) | $(TARGET_BIN) $(SECRET_CLIENT_PATH)/$(TARGET_LIB)/libsecret-agent-client-c.a
+aql: $(call objects, $(OBJECTS)) $(TOML_PATH)/libtoml.a | $(TARGET_BIN) $(SECRET_CLIENT_PATH)/$(TARGET_LIB)/libsecret-agent-client-c.a
 	$(call executable, $(empty), $(empty), $(empty), $(LDFLAGS), $(LIBRARIES))
 
 .PHONY: c-client
 c-client: $(CLIENT_PATH)/$(TARGET_LIB)/libaerospike.a
 
 $(CLIENT_PATH)/$(TARGET_LIB)/libaerospike.a:
-	$(MAKE) -C $(CLIENT_PATH)
+	$(MAKE) -C $(CLIENT_PATH) EXT_CFLAGS="$(HARDENING_CFLAGS)"
 
 
 .PHONY: jansson
@@ -221,7 +232,7 @@ $(JANSSON_PATH)/src/.libs/libjansson.a: $(JANSSON_PATH)/Makefile
 	$(MAKE) -C $(JANSSON_PATH)
 
 $(JANSSON_PATH)/Makefile: $(JANSSON_PATH)/configure
-	cd $(JANSSON_PATH) && ./configure
+	cd $(JANSSON_PATH) && ./configure CFLAGS="-O2 -fPIC $(HARDENING_CFLAGS)"
 
 $(JANSSON_PATH)/configure:
 	cd $(JANSSON_PATH) && autoupdate && autoreconf -i
@@ -234,13 +245,15 @@ secret-agent-client: $(SECRET_CLIENT_PATH)/$(TARGET_LIB)/libsecret-agent-client-
 # Static library only; its Makefile ignores our CFLAGS, so the include paths go in INC_PATH.
 $(SECRET_CLIENT_PATH)/$(TARGET_LIB)/libsecret-agent-client-c.a: | $(JANSSON_PATH)/src/.libs/libjansson.a
 	$(MAKE) -C $(SECRET_CLIENT_PATH) $(TARGET_LIB)/libsecret-agent-client-c.a \
-		INC_PATH="src/include $(abspath $(JANSSON_PATH)/src) $(OPENSSL_INCLUDE)"
+		INC_PATH="src/include $(abspath $(JANSSON_PATH)/src) $(OPENSSL_INCLUDE)" \
+		CFLAGS="-fPIC -g -O2 $(HARDENING_CFLAGS)"
 
 .PHONY: toml
-toml: $(TOML_PATH)/libtoml.a $(TOML_PATH)/toml.o
+toml: $(TOML_PATH)/libtoml.a
 
-$(TOML_PATH)/libtoml.a $(TOML_PATH)/toml.o:
-	$(MAKE) -C toml
+# Rebuilt, and aql relinked, when the parser changes.
+$(TOML_PATH)/libtoml.a: $(TOML_PATH)/toml.c $(TOML_PATH)/toml.h
+	$(MAKE) -C toml EXT_CFLAGS="-fPIC $(HARDENING_CFLAGS)"
 
 
 install:

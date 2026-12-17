@@ -189,27 +189,35 @@ def check_for_valgrind() -> bool:
     return os.path.isfile("valgrind")
 
 
-def run_aql(args=None, timeout=None, piped=None, stdin=None) -> subprocess.CompletedProcess:
-    cmds = [
-        "../target/Linux-x86_64/bin/aql",
-        "../target/Darwin-x86_64/bin/aql",
-        "../target/Darwin-arm64/bin/aql",
-        "target/Linux-x86_64/bin/aql",
-        "target/Darwin-x86_64/bin/aql",
-        "target/Darwin-arm64/bin/aql",
-    ]
+def aql_path() -> str:
+    """The built aql, as an absolute path, so a test can run it from another directory."""
+    platforms = ["Linux-x86_64", "Linux-aarch64", "Darwin-x86_64", "Darwin-arm64"]
 
-    cmd = [cmd for cmd in cmds if os.path.isfile(cmd)]
+    for root in ["..", "."]:
+        for platform in platforms:
+            path = os.path.join(root, "target", platform, "bin", "aql")
+            if os.path.isfile(path):
+                return os.path.abspath(path)
+
+    raise FileNotFoundError("aql isn't built")
+
+
+def run_aql(args=None, timeout=None, piped=None, stdin=None, cwd=None, env=None) -> subprocess.CompletedProcess:
+    cmd = [aql_path()]
     args = [] if args is None else args
     cmd.extend(args)
     if piped is None and stdin is None:
-        return subprocess.run(cmd, capture_output=True, timeout=timeout)
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd, env=env)
 
     # A new session has no controlling terminal, so aql reads the piped stdin.
     if stdin is not None:
-        return subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=stdin, start_new_session=True)
+        return subprocess.run(
+            cmd, capture_output=True, timeout=timeout, stdin=stdin, start_new_session=True, cwd=cwd, env=env
+        )
 
-    return subprocess.run(cmd, capture_output=True, timeout=timeout, input=piped.encode(), start_new_session=True)
+    return subprocess.run(
+        cmd, capture_output=True, timeout=timeout, input=piped.encode(), start_new_session=True, cwd=cwd, env=env
+    )
 
 
 def create_client(seed: tuple[str, int] = None):

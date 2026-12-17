@@ -4,9 +4,10 @@ on:
   repository_dispatch:
     types: [mac-build]
   push:
-    branches: [actionsHub, main, "*-bugfix"]
+    # Release branches, such as release-9.4.0, take PRs as main does.
+    branches: [actionsHub, main, "*-bugfix", "release-*"]
   pull_request:
-    branches: [main]
+    branches: [main, "release-*"]
   workflow_call:
     inputs:
       submodule:

@@ -35,6 +35,7 @@
 #include <aerospike/mod_lua_config.h>
 
 #include <asql.h>
+#include "asql_conf.h"
 #include "asql_print.h"
 #include "toml.h"
 
@@ -60,6 +61,16 @@
 #define SA_PORT_EXPECTED "an integer from 1 to 65535"
 #define SA_TIMEOUT_EXPECTED "an integer from 1 to 2147483647"
 #define SA_CA_FILE_EXPECTED "a path to a CA certificate file"
+
+// How a config file is read, and what happens when it can't be opened.
+typedef enum {
+	// /etc/aerospike/astools.conf or ~/.aerospike/astools.conf: it needn't exist.
+	CONF_DEFAULT,
+	// --config-file, --only-config-file or an include file: it must be read.
+	CONF_NAMED,
+	// A file in an include directory: it's skipped.
+	CONF_IN_DIR
+} conf_file_kind;
 
 //=========================================================
 // Inline and Macros.
@@ -167,10 +178,13 @@ static bool config_aql(toml_table_t* conftab, asql_config* c, const char* instan
 static bool config_secret_agent(toml_table_t* conftab, asql_config* c, const char* instance, char errbuf[]);
 static bool config_include(toml_table_t* conftab, asql_config* c, const char* instance, int level);
 
-static bool config_parse_file(const char* fname, toml_table_t** tab, char errbuf[]);
+static void config_skipped(asql_config* c, const char* path, const char* reason, bool agent_read);
+static bool config_unreadable(asql_config* c, const char* fname, conf_file_kind kind, int err);
+static bool user_config_path(char* path, size_t size);
 
 static bool config_from_dir(asql_config* c, const char* instance, char* dirname, int level);
-static bool config_from_file(asql_config* c, const char* instance, const char* fname, int level);
+static bool config_from_file(asql_config* c, const char* instance, const char* fname, int level,
+		conf_file_kind kind, bool* agent_read);
 static bool config_from_files(asql_config* c, const char* instance, const char* cmd_config_fname);
 static void config_default(asql_config* c, const char* instance);
 
@@ -234,23 +248,35 @@ print_config_file_option()
 	// Deprecated
 	//fprintf(stdout, " --tls-encrypt-only   Disable TLS certificate verification.\n");
 	fprintf(stdout, " --tls-name=TLS_NAME\n");
-	fprintf(stdout, "                      Specify host tls name.\n");
+	fprintf(stdout, "                      TLS name for the hosts that don't give one in --host.\n"
+                    "                      The server's certificate should name it as a DNS or IP\n"
+                    "                      subject alternative name. A match on the certificate's\n"
+                    "                      CN alone still connects, with a deprecation warning.\n");
 	fprintf(stdout, " --tls-cafile=TLS_CAFILE\n");
 	fprintf(stdout, "                      Path to a trusted CA certificate file.\n");
 	fprintf(stdout, " --tls-capath=TLS_CAPATH.\n");
 	fprintf(stdout, "                      Path to a directory of trusted CA certificates.\n");
 	fprintf(stdout, " --tls-protocols=TLS_PROTOCOLS\n");
-	fprintf(stdout, "                      Set the TLS protocol selection criteria. This format\n"
-                    "                      is the same as Apache's SSLProtocol documented at http\n"
-                    "                      s://httpd.apache.org/docs/current/mod/mod_ssl.html#ssl\n"
-                    "                      protocol . If not specified the asadm will use ' -all\n"
-                    "                      +TLSv1.2' if has support for TLSv1.2,otherwise it will\n"
-                    "                      be ' -all +TLSv1'.\n");
+	fprintf(stdout, "                      TLS versions to offer: TLSv1, TLSv1.1, TLSv1.2, TLSv1.3,\n"
+                    "                      or all (TLS 1.0 to 1.3), separated by commas or spaces.\n"
+                    "                      A version without a prefix sets the list, and must come\n"
+                    "                      first. '+' or '-' before a version adds or removes it,\n"
+                    "                      as in \"TLSv1.2,+TLSv1.3\". Each connection uses the\n"
+                    "                      highest version that both aql and the server allow.\n"
+                    "                      TLSv1 and TLSv1.1 are deprecated, and Aerospike Database\n"
+                    "                      9.0.0 removes them.\n"
+                    "                      Default: TLSv1.2,+TLSv1.3\n");
 	fprintf(stdout, " --tls-cipher-suite=TLS_CIPHER_SUITE\n");
-	fprintf(stdout, "                     Set the TLS cipher selection criteria. The format is\n"
-                	"                     the same as Open_sSL's Cipher List Format documented\n"
-                	"                     at https://www.openssl.org/docs/man1.0.1/apps/ciphers.\n"
-                	"                     html\n");
+	fprintf(stdout, "                      Cipher suites to allow, separated by colons. For TLS 1.2\n"
+                    "                      and older, the format is OpenSSL's cipher list format,\n"
+                    "                      documented at\n"
+                    "                      https://docs.openssl.org/master/man1/openssl-ciphers/.\n"
+                    "                      For TLS 1.3, name suites that start with TLS_, such as\n"
+                    "                      TLS_AES_256_GCM_SHA384, without '!', '-' or '+'. A list\n"
+                    "                      with no TLS 1.3 suite leaves TLS 1.3 on OpenSSL's\n"
+                    "                      default suites, with a warning. A list of only TLS 1.3\n"
+                    "                      suites needs --tls-protocols=TLSv1.3.\n"
+                    "                      Default: OpenSSL's default suites\n");
 	fprintf(stdout, " --tls-keyfile=TLS_KEYFILE\n");
 	fprintf(stdout, "                      Path to the key for mutual authentication (if\n"
                     "                      Aerospike Cluster is supporting it).\n");
@@ -318,6 +344,8 @@ print_config_file_option()
 	fprintf(stdout, " Aerospike Secret Agent used for 'secrets:<resource>:<key>' passwords.\n");
 	fprintf(stdout, " In a config file, set these in the [secret-agent] section as sa-address,\n");
 	fprintf(stdout, " sa-port, sa-timeout and sa-ca-file.\n");
+	fprintf(stdout, " With --instance, a [secret-agent_<instance>] section replaces [secret-agent]\n");
+	fprintf(stdout, " whole: none of its keys are kept, so repeat each one, sa-ca-file above all.\n");
 	fprintf(stdout, " --sa-address=HOST\n");
 	fprintf(stdout, "                      HOST is \"<host>[:<port>]\" or \"[<ipv6>][:<port>]\".\n");
 	fprintf(stdout, "                      Secret Agent hostname or IP address.\n");
@@ -364,10 +392,16 @@ print_config_help(int argc, char* argv[])
 	fprintf(stdout, " --instance=name\n");
 	fprintf(stdout, "                      Section with these instance is read. e.g in case instance `a` is specified\n");
 	fprintf(stdout, "                      sections cluster_a, aql_a, secret-agent_a is read.\n");
+	fprintf(stdout, "                      aql_a and secret-agent_a replace aql and secret-agent whole: repeat\n");
+	fprintf(stdout, "                      every key they need, sa-ca-file above all.\n");
 	fprintf(stdout, " --config-file=path\n");
 	fprintf(stdout, "                      Read this file after default configuration file.\n");
 	fprintf(stdout, " --only-config-file=path\n");
 	fprintf(stdout, "                      Read only this configuration file.\n");
+	fprintf(stdout, "A file named with --config-file, --only-config-file or an include file must\n");
+	fprintf(stdout, "be readable. A file in an include directory that can't be read or parsed is\n");
+	fprintf(stdout, "skipped, and then 'secrets:' passwords are refused: it may have held the\n");
+	fprintf(stdout, "[secret-agent] section.\n");
 	fprintf(stdout, "\n\n");
 }
 
@@ -435,15 +469,9 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 
 	config_default(conf, instance);
 
-	struct stat config_stat;
-
-	if (read_conf_files && config_fname && stat(config_fname, &config_stat) != 0 && errno == ENOENT) {
-		fprintf(stderr, "Warning: cannot read config file %s: %s\n", config_fname, strerror(errno));
-	}
-
 	if (read_conf_files) {
 		if (read_only_conf_file) {
-			if (! config_from_file(conf, instance, config_fname, 0)) {
+			if (! config_from_file(conf, instance, config_fname, 0, CONF_NAMED, NULL)) {
 				return false;
 			}
 		} else {
@@ -716,11 +744,16 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 		fprintf(stdout, "User:         %s\n", conf->base.user
 				? conf->base.user : "None");
 
-		if (read_conf_files) {
-			char user_config_fname[128];
-			snprintf(user_config_fname, 127, "%s/%s", getenv("HOME"), ASQL_CONFIG_FILE);
-			fprintf(stdout, "Config File:  /etc/aerospike/astools.conf %s %s\n",
-					user_config_fname, config_fname ? config_fname : "");
+		if (read_only_conf_file) {
+			fprintf(stdout, "Config File:  %s\n", config_fname);
+		} else if (read_conf_files) {
+			// config_from_files() has already refused a HOME that's too long.
+			char user_config_fname[PATH_MAX];
+
+			user_config_path(user_config_fname, sizeof(user_config_fname));
+			fprintf(stdout, "Config File:  /etc/aerospike/astools.conf%s%s%s%s\n",
+					user_config_fname[0] ? " " : "", user_config_fname,
+					config_fname ? " " : "", config_fname ? config_fname : "");
 		} else {
 			fprintf(stdout, "Config File:  None\n");
 		}
@@ -746,9 +779,7 @@ config_free(asql_config* conf)
 		free(base->user);
 	}
 
-	if (base->password) {
-		free(base->password);
-	}
+	password_free(base->password);
 
 	// Tls ownership is passed to as_config.tls so that would
 	// free it up under aerospike_destroy.
@@ -760,6 +791,28 @@ config_free(asql_config* conf)
 	free(base->sa.port);
 	free(base->sa.cafile);
 	free(base->sa.cafile_opt);
+	free(base->sa.skipped_file);
+}
+
+// Zeroes a buffer that held a password, in a way the compiler can't drop.
+void
+wipe(void* buf, size_t size)
+{
+	volatile uint8_t* p = buf;
+
+	for (size_t i = 0; i < size; i++) {
+		p[i] = 0;
+	}
+}
+
+// Frees a string that may hold a password, wiping it first.
+void
+password_free(char* pw)
+{
+	if (pw) {
+		wipe(pw, strlen(pw) + 1);
+		free(pw);
+	}
 }
 
 
@@ -1090,10 +1143,9 @@ config_str(toml_table_t* curtab, const char* name, char** ptr)
 		return false;
 	}
 
-	if (*ptr) {
-		free(*ptr);
-		*ptr = NULL;
-	}
+	// The value it replaces may be a password.
+	password_free(*ptr);
+	*ptr = NULL;
 
 	char* sval;
 	if (0 == toml_rtos(value, &sval)) {
@@ -1158,7 +1210,7 @@ config_aql(toml_table_t* conftab, asql_config* c, const char* instance, char err
 	const char* name;
 	const char* value;
 
-	for (uint8_t i = 0; 0 != (name = toml_key_in(curtab, i)); i++) {
+	for (int i = 0; 0 != (name = toml_key_in(curtab, i)); i++) {
 
 		value = toml_raw_in(curtab, name);
 		if (!value) {
@@ -1234,7 +1286,7 @@ config_cluster(toml_table_t* conftab, asql_config* c, const char* instance, char
 
 	const char* name;
 
-	for (uint8_t i = 0; 0 != (name = toml_key_in(curtab, i)); i++) {
+	for (int i = 0; 0 != (name = toml_key_in(curtab, i)); i++) {
 
 		bool status;
 
@@ -1399,7 +1451,7 @@ config_secret_agent(toml_table_t* conftab, asql_config* c, const char* instance,
 	const char* port_name = NULL;
 	bool status = true;
 
-	for (uint8_t i = 0; status && 0 != (name = toml_key_in(curtab, i)); i++) {
+	for (int i = 0; status && 0 != (name = toml_key_in(curtab, i)); i++) {
 
 		if (! strcasecmp("sa-address", name)) {
 			status = config_str(curtab, name, &address);
@@ -1457,6 +1509,24 @@ config_secret_agent(toml_table_t* conftab, asql_config* c, const char* instance,
 	return status;
 }
 
+// A file skipped in an include directory may have held Secret Agent settings that were never read. Then a
+// "secrets:" password isn't fetched: it could go to another agent, or without TLS. agent_read says that all of
+// the file's agent settings were read, as when only its [cluster] section had a key aql doesn't know.
+static void
+config_skipped(asql_config* c, const char* path, const char* reason, bool agent_read)
+{
+	if (reason) {
+		fprintf(stderr, "Skipped config file %s: %s\n", path, reason);
+	}
+	else {
+		fprintf(stderr, "Skipped config file %s\n", path);
+	}
+
+	if (! agent_read && ! c->base.sa.skipped_file) {
+		c->base.sa.skipped_file = strdup(path);
+	}
+}
+
 static bool
 config_from_dir(asql_config* c, const char* instance, char* dirname, int level)
 {
@@ -1464,7 +1534,7 @@ config_from_dir(asql_config* c, const char* instance, char* dirname, int level)
 	struct dirent* entry;
 
 	if ((dp = opendir(dirname)) == NULL) {
-		fprintf(stderr, "Failed to open directory %s\n", dirname);
+		fprintf(stderr, "Failed to open directory %s: %s\n", dirname, strerror(errno));
 		return false;
 	}
 
@@ -1476,28 +1546,30 @@ config_from_dir(asql_config* c, const char* instance, char* dirname, int level)
 		}
 
 		char path[strlen(dirname) + 1 + strlen(entry->d_name) + 1];
-		sprintf(path, "%s/%s", dirname, entry->d_name);
+		snprintf(path, sizeof(path), "%s/%s", dirname, entry->d_name);
 
 		struct stat statbuf;
 
 		if (lstat(path, &statbuf) != 0) {
+			config_skipped(c, path, strerror(errno), false);
 			continue;
 		}
 
-		// As in asadm, a link to a directory is not followed, so a link loop is not walked.
+		// As in asadm, a link to a file is followed, but not a link to a directory, so a link loop is not walked.
 		bool link = S_ISLNK(statbuf.st_mode);
 
 		if (link && stat(path, &statbuf) != 0) {
-			fprintf(stderr, "Warning: cannot read config file %s: %s\n", path, strerror(errno));
+			config_skipped(c, path, strerror(errno), false);
 			continue;
 		}
 
 		bool loaded = true;
+		bool agent_read = false;
 
 		if (S_ISDIR(statbuf.st_mode) && ! link) {
 			loaded = config_from_dir(c, instance, path, level);
 		} else if (S_ISREG(statbuf.st_mode)) {
-			loaded = config_from_file(c, instance, path, level);
+			loaded = config_from_file(c, instance, path, level, CONF_IN_DIR, &agent_read);
 		}
 
 		if (! loaded) {
@@ -1506,8 +1578,8 @@ config_from_dir(asql_config* c, const char* instance, char* dirname, int level)
 				return false;
 			}
 
-			// ignore file loading error inside include directory
-			fprintf(stderr, "Skipped .....\n");
+			// Any other error in a file inside an include directory skips the file.
+			config_skipped(c, path, NULL, agent_read);
 		}
 	}
 
@@ -1519,7 +1591,7 @@ static bool
 config_include(toml_table_t* conftab, asql_config* c, const char* instance, int level)
 {
 	if (level > 3) {
-		fprintf(stderr, "include max recursion level %d", level);
+		fprintf(stderr, "include max recursion level %d\n", level);
 		return false;
 	}
 
@@ -1530,7 +1602,7 @@ config_include(toml_table_t* conftab, asql_config* c, const char* instance, int 
 	}
 
 	const char* name;
-	for (uint8_t i = 0; 0 != (name = toml_key_in(curtab, i)); i++) {
+	for (int i = 0; 0 != (name = toml_key_in(curtab, i)); i++) {
 
 		bool status;
 
@@ -1539,7 +1611,7 @@ config_include(toml_table_t* conftab, asql_config* c, const char* instance, int 
 			status = config_str(curtab, name, &fname);
 
 			if (status) {
-				if (! config_from_file(c, instance, fname, level + 1)) {
+				if (! config_from_file(c, instance, fname, level + 1, CONF_NAMED, NULL)) {
 					free(fname);
 					return false;
 				}
@@ -1571,64 +1643,75 @@ config_include(toml_table_t* conftab, asql_config* c, const char* instance, int 
 	return true;
 }
 
+// A file that can't be opened. A default file needn't exist, and one that can't be read is passed over, so that
+// a /etc/aerospike/astools.conf only root can read doesn't stop other users. A file that was named must be read:
+// it may set the cluster, the user or the Secret Agent's CA file.
 static bool
-config_from_file(asql_config* c, const char* instance, const char* fname, int level)
+config_unreadable(asql_config* c, const char* fname, conf_file_kind kind, int err)
 {
-	bool status = true;
-	//fprintf(stderr, "Load file %d:%s\n", level, fname);
-	toml_table_t* conftab = NULL;
+	switch (kind) {
+		case CONF_DEFAULT:
+			if (err != ENOENT) {
+				fprintf(stderr, "Warning: cannot read config file %s: %s\n", fname, strerror(err));
+			}
+			return true;
+
+		case CONF_IN_DIR:
+			config_skipped(c, fname, strerror(err), false);
+			return true;
+
+		default:
+			fprintf(stderr, "Error: cannot read config file %s: %s\n", fname, strerror(err));
+			return false;
+	}
+}
+
+// agent_read, if not NULL, is set when all the file's Secret Agent settings were read, even if a later section
+// failed.
+static bool
+config_from_file(asql_config* c, const char* instance, const char* fname, int level, conf_file_kind kind,
+		bool* agent_read)
+{
+	FILE* fp = fopen(fname, "r");
+
+	if (! fp) {
+		return config_unreadable(c, fname, kind, errno);
+	}
 
 	char errbuf[ERR_BUF_SIZE] = {""};
-	if (! config_parse_file((char*)fname, &conftab, errbuf)) {
-		status = false;
-	}
-	else if (! conftab) {
-		status = true;
+	toml_table_t* conftab = toml_parse_file(fp, errbuf, ERR_BUF_SIZE);
+	bool status = false;
+
+	fclose(fp);
+
+	if (! conftab) {
+		// errbuf says why it didn't parse.
 	}
 	else if (! config_secret_agent(conftab, c, instance, errbuf)) {
 		c->base.sa.section_rejected = true;
-		status = false;
 	}
-	else if (! config_cluster(conftab, c, instance, errbuf)) {
-		status = false;
-	}
-	else if (! config_aql(conftab, c, instance, errbuf)) {
-		status = false;
-	}
-	else if (! config_include(conftab, c, instance, level)) {
-		status = false;
+	else {
+		// Its own section is read. An included file's may not be, if an error comes first.
+		if (agent_read) {
+			*agent_read = ! toml_table_in(conftab, "include");
+		}
+
+		status = config_cluster(conftab, c, instance, errbuf) && config_aql(conftab, c, instance, errbuf) &&
+				config_include(conftab, c, instance, level);
 	}
 
 	toml_free(conftab);
 
 	if (! status) {
-		fprintf(stderr, "Parse error `%s` in file [%d:%s]\n", errbuf, level, fname);
+		// With no message, the error was printed where it was found, such as in an included file.
+		if (errbuf[0]) {
+			fprintf(stderr, "Parse error `%s` in file [%d:%s]\n", errbuf, level, fname);
+		}
+		else {
+			fprintf(stderr, "Error in config file [%d:%s]\n", level, fname);
+		}
 	}
 	return status;
-}
-
-static bool
-config_parse_file(const char* fname, toml_table_t** tab, char errbuf[])
-{
-	FILE* fp = fopen(fname, "r");
-
-	if (! fp) {
-		if (errno != ENOENT) {
-			fprintf(stderr, "Warning: cannot read config file %s: %s\n", fname, strerror(errno));
-		}
-
-		// it ok if file is not found
-		return true;
-	}
-
-	*tab = toml_parse_file(fp, errbuf, ERR_BUF_SIZE);
-	fclose(fp);
-
-	if (! *tab) {
-		return false;
-	}
-
-	return true;
 }
 
 static void
@@ -1656,6 +1739,31 @@ config_default(asql_config* c, const char* instance)
 	c->base.sa.cafile = NULL;
 	c->base.sa.cafile_opt = NULL;
 	c->base.sa.section_rejected = false;
+	c->base.sa.skipped_file = NULL;
+}
+
+// Sets path to ~/.aerospike/astools.conf, or to "" without HOME: printf would turn a NULL HOME into "(null)", a
+// path in the current directory. False if HOME is too long, rather than read a path cut short.
+static bool
+user_config_path(char* path, size_t size)
+{
+	const char* home = getenv("HOME");
+
+	path[0] = 0;
+
+	if (! home || home[0] == 0) {
+		return true;
+	}
+
+	int len = snprintf(path, size, "%s/%s", home, ASQL_CONFIG_FILE);
+
+	if (len < 0 || (size_t)len >= size) {
+		fprintf(stderr, "HOME is too long\n");
+		path[0] = 0;
+		return false;
+	}
+
+	return true;
 }
 
 static bool
@@ -1663,20 +1771,24 @@ config_from_files(asql_config* c, const char* instance,
 		const char* cmd_config_fname)
 {
 	// Load /etc/aerospike/astools.conf
-	if (! config_from_file(c, instance, "/etc/aerospike/astools.conf", 0)) {
+	if (! config_from_file(c, instance, "/etc/aerospike/astools.conf", 0, CONF_DEFAULT, NULL)) {
 		return false;
 	}
 
 	// Load $HOME/.aerospike/astools.conf
-	char user_config_fname[128];
-	snprintf(user_config_fname, 127, "%s/%s", getenv("HOME"), ASQL_CONFIG_FILE);
-	if (! config_from_file(c, instance, user_config_fname, 0)) {
+	char user_config_fname[PATH_MAX];
+
+	if (! user_config_path(user_config_fname, sizeof(user_config_fname))) {
+		return false;
+	}
+
+	if (user_config_fname[0] && ! config_from_file(c, instance, user_config_fname, 0, CONF_DEFAULT, NULL)) {
 		return false;
 	}
 
 	// Load user passed conf file
 	if (cmd_config_fname) {
-		if (! config_from_file(c, instance, cmd_config_fname, 0)) {
+		if (! config_from_file(c, instance, cmd_config_fname, 0, CONF_NAMED, NULL)) {
 			return false;
 		}
 	}
@@ -1686,11 +1798,9 @@ config_from_files(asql_config* c, const char* instance,
 static char*
 safe_strdup(char* in, char* val)
 {
-	if (in) {
-		free(in);
-	}
-	in = strdup(val);
-	return in;
+	// The value it replaces may be a password.
+	password_free(in);
+	return strdup(val);
 }
 
 static bool
@@ -1756,7 +1866,7 @@ sa_parse_port(const char* str, char** port)
 		return false;
 	}
 
-	char buf[8];
+	char buf[24];
 	snprintf(buf, sizeof(buf), "%ld", val);
 	*port = strdup(buf);
 	return true;
