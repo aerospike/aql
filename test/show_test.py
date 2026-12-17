@@ -4,6 +4,10 @@ import utils
 
 as_client = None
 
+# Fields that only newer servers return, and the version that added each. The suite runs against each supported
+# server version. exp is the expression of an expression index, which Database 8.1.0 added.
+NEWER_FIELDS = {"exp": (8, 1)}
+
 class ShowPositiveTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -68,6 +72,9 @@ class ShowPositiveTest(unittest.TestCase):
         status = json_out[1]
 
         self.assertEqual(len(rows[:-1]), row_count)
+
+        version = utils.server_version()
+        column_keys = [key for key in column_keys if version >= NEWER_FIELDS.get(key, (0, 0))]
 
         for row in rows[:-1]:
             self.assertCountEqual(list(row.keys()), column_keys)

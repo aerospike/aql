@@ -276,6 +276,10 @@ cleanmodules:
 
 E2E_TEST_CMD = pytest --disable-warnings --ignore=test/fips_test.py test/
 FIPS_TEST_CMD = pytest --disable-warnings test/fips_test.py
+# The suites that start a Community Edition server (utils.run_containers). CI runs them against each
+# supported server version, set by AEROSPIKE_VERSION, as in: AEROSPIKE_VERSION=8.1 make test-server
+SERVER_TESTS = $(sort $(shell grep -l 'utils\.run_containers' test/*_test.py))
+SERVER_TEST_CMD = pytest --disable-warnings $(SERVER_TESTS)
 
 .PHONY: init
 init:
@@ -285,6 +289,11 @@ init:
 .PHONY: test
 test: all
 	pipenv run $(E2E_TEST_CMD)
+
+.PHONY: test-server
+test-server: all
+	$(if $(SERVER_TESTS),,$(error no test/*_test.py calls utils.run_containers))
+	pipenv run $(SERVER_TEST_CMD)
 
 .PHONY: fips
 fips:

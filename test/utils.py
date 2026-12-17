@@ -13,7 +13,9 @@ import aerospike
 import docker
 
 SET_NAME = "aql-tests"
-AEROSPIKE_VERSION = "latest"
+# The aerospike/aerospike-server (Community Edition) tag that run_containers starts, such as "8.1". CI sets
+# it for each supported server version; unset, the suites use the newest release.
+AEROSPIKE_VERSION = os.environ.get("AEROSPIKE_VERSION") or "latest"
 PORT = 10000
 SERVER_IP = "127.0.0.1"
 CONTAINER_NAME = "aql-test-server"
@@ -283,6 +285,17 @@ def delete_sindex(name, ns):
         "sindex-delete:ns={};indexname={}".format(ns, name)
     )
     print("Successfully deleted secondary index", name)
+
+
+def server_version() -> tuple[int, int]:
+    """The major and minor version of the server that as_client is connected to, as in (8, 1)."""
+    for error, response in as_client.info_all("build").values():
+        if error is None:
+            # The response is "build\t8.1.2.6\n".
+            major, minor = response.split("\t")[-1].strip().split(".")[:2]
+            return int(major), int(minor)
+
+    raise RuntimeError("no node answered the build info command")
 
 
 def parse_json_output(output: bytes) -> dict[str, Any]:
