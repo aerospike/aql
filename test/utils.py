@@ -287,6 +287,45 @@ def delete_sindex(name, ns):
     print("Successfully deleted secondary index", name)
 
 
+def create_index(name: str, set_: str, bin: str, type_: str, itype: str = "default", ns: str = "test"):
+    """Creates a secondary index with the info command every supported server takes, and waits until it can be
+    queried. type_ is numeric, string or geo2dsphere; itype is default, list, mapkeys or mapvalues."""
+    as_client.info_all(
+        "sindex-create:namespace={};set={};indexname={};indextype={};indexdata={},{}".format(
+            ns, set_, name, itype, bin, type_
+        )
+    )
+
+    deadline = time.time() + 30
+
+    while time.time() < deadline:
+        for error, response in as_client.info_all("sindex-list:").values():
+            indexes = response.split("\t")[-1].split(";")
+
+            if error is None and any("indexname={}:".format(name) in i and "state=RW" in i for i in indexes):
+                return
+
+        time.sleep(0.2)
+
+    raise RuntimeError("index {} wasn't ready in 30 seconds".format(name))
+
+
+def json_documents(output: str) -> list:
+    """The JSON documents aql printed in JSON output mode, in order. A command that returns rows prints [rows,
+    status]; one that doesn't prints [status]."""
+    decoder = json.JSONDecoder()
+    output = "\n" + output
+    documents = []
+    i = output.find("\n[")
+
+    while i >= 0:
+        document, end = decoder.raw_decode(output, i + 1)
+        documents.append(document)
+        i = output.find("\n[", end)
+
+    return documents
+
+
 def server_version() -> tuple[int, int]:
     """The major and minor version of the server that as_client is connected to, as in (8, 1)."""
     for error, response in as_client.info_all("build").values():

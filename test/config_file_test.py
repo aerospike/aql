@@ -259,6 +259,51 @@ class ConfigFileTest(unittest.TestCase):
         self.assertNotIn("Parse error", out)
         self.assertIn(CONNECT_FAILED, out)
 
+    def assert_connects_to_its_host(self, content: str):
+        """The file parses, and aql tries the host and port its [cluster] section names: 127.0.0.1, port 1."""
+        config = self.config(content)
+        out = utils.run_aql(["--only-config-file", config, "-c", "show namespaces"], timeout=30,
+                            env=dict(os.environ, HOME=self.home))
+        text = out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+
+        self.assertNotIn("Parse error", text)
+        self.assertIn("Socket connect failed: 127.0.0.1:1", text)
+
+    def test_unicode_escapes_in_a_string(self):
+        self.assert_connects_to_its_host('[cluster]\nhost = "\\u0031\\u0032\\u0037.0.0.\\U00000031"\nport = 1\n')
+
+    def test_line_ending_backslash_in_a_multi_line_string(self):
+        self.assert_connects_to_its_host('[cluster]\nhost = """127.0.\\\n      0.1"""\nport = 1\n')
+
+    def test_arrays_of_tables(self):
+        self.assert_connects_to_its_host('[[extra]]\na = 1\n[[extra]]\na = 2\n[cluster]\nhost = "127.0.0.1"\nport = 1\n')
+
+    def test_inline_tables(self):
+        self.assert_connects_to_its_host(
+            '[aql]\nx = { a = 1, b = { c = "d" } }\n[cluster]\nhost = "127.0.0.1"\nport = 1\n'
+        )
+
+    def test_deep_inline_tables_are_a_parse_error(self):
+        self.assert_parse_error("[aql]\nx = {}1{}\n".format("{a = " * 100_000, "}" * 100_000), "line 2: nested too deep")
+
+    def test_bad_unicode_escape_is_a_parse_error(self):
+        self.assert_parse_error('[cluster]\nhost = "\\uZZZZ"\n', "line 2: expect hex char")
+
+    @parameterized.expand(
+        [
+            ("cluster_port", '[cluster]\nport = "abc"\n', "Invalid parameter value for `port` in `cluster` section."),
+            ("aql_timeout", '[aql]\ntimeout = "slow"\n', "Invalid parameter value for `timeout` in `aql` section"),
+            ("aql_outputtypes", "[aql]\noutputtypes = 1\n", "Invalid parameter value for `outputtypes` in `aql` section"),
+        ]
+    )
+    def test_value_of_the_wrong_type_stops(self, _, content, error):
+        config = self.config(content)
+        rc, out = self.run_aql(["--only-config-file", config])
+
+        self.assertNotEqual(rc, 0)
+        self.assertIn(error, out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
     # The Secret Agent's CA file.
 
     def run_with_ca_file(self, ca_file: str) -> tuple[int, str, list]:
