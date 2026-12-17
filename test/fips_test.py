@@ -105,7 +105,8 @@ def remove_leftovers(client):
 
 
 class FipsTest(unittest.TestCase):
-    """aql built against RHEL 9's OpenSSL, run with that OpenSSL forced into FIPS mode."""
+    """aql built against RHEL 9's OpenSSL, run with that OpenSSL forced into FIPS mode. The server is Enterprise
+    Edition, not in FIPS mode: a FIPS-mode server needs the Federal Edition."""
 
     @classmethod
     def setUpClass(cls):
@@ -224,7 +225,10 @@ class FipsTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn(SEED_ROW, out)
 
-    def test_password_login_over_tls(self):
+    def test_password_login_to_a_server_outside_fips_mode(self):
+        """Not a FIPS login. The C client hashes the password with bcrypt in its own code, outside OpenSSL
+        (CLIENT-6023), and a server in FIPS mode refuses it. This checks only that FIPS mode on aql's host
+        doesn't stop a password login to a server that takes one."""
         rc, out = self.aql("-U {} -P {}".format(PASSWORD_USER, PASSWORD))
 
         self.assertEqual(rc, 0, out)

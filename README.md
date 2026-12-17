@@ -70,3 +70,5 @@ make fips
 ```
 Builds aql from the working tree in a RHEL 9 container and runs it with that container's OpenSSL forced into FIPS mode, against a TLS server that requires client certificates. Not part of `make test`. The first run builds the client image.
 
+In FIPS mode, log in with PKI (`--auth PKI`). A password login hashes the password with bcrypt in the C client, outside OpenSSL's FIPS provider, and a server in FIPS mode refuses it.
+
