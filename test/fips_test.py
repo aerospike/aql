@@ -9,7 +9,11 @@ import utils
 from secret_agent_server_test import SERVER_IMAGE, SERVER_TAG, admin_client, feature_key, pid_alive
 from secret_agent_test import closed_port, make_ca, make_leaf, write
 
-CLIENT_IMAGE = "aql-e2e-fips-client"
+# The release workflow builds and install-tests the el9 package in this image. Its openssl-libs is 3.2.2, and
+# installing aql's package must leave it there: the package accepts any OpenSSL 3.
+UBI_IMAGE = "redhat/ubi9:9.6"
+OPENSSL_FLOOR = "3.2.2"
+KEY_PASSWORD = "key-pw-9Xq2"
 OWNER_LABEL = "aql-fips-owner"
 FIPS_ENV = {"OPENSSL_FORCE_FIPS_MODE": "1"}
 TLS_NAME = "fips-server"
@@ -84,13 +88,56 @@ namespace test {{
 """
 
 
-def build_client_image():
+def build_rpm(docker, out_dir: str, labels: dict) -> str:
+    """The el9 package, built as the release workflow builds it: this repo's install_deps.sh and build_packages in
+    UBI 9.6. AQL_FIPS_RPM names one already built instead. Returns its file name in out_dir."""
+    prebuilt = os.environ.get("AQL_FIPS_RPM")
+
+    if prebuilt:
+        shutil.copy(prebuilt, out_dir)
+        return os.path.basename(prebuilt)
+
+    # Each stage runs in its own bash: errexit is ignored in a function called on the left of ||.
+    script = """
+cp -a /aql-src /build && cd /build || exit 1
+bash -c 'source .github/bin/install_deps.sh && install_deps_el9' >/out/deps.log 2>&1 ||
+	{ echo "install_deps_el9 failed:"; tail -40 /out/deps.log; exit 1; }
+bash -c '
+	set -euo pipefail
+	git config --global --add safe.directory "*"
+	git submodule foreach --quiet --recursive "git clean -xfdq"
+	rm -rf target pkg/target
+	make -C toml clean >/dev/null
+	export ENV_DISTRO=el9 BUILD_DISTRO=el9 PKG_VERSION=$(tr -d "[:space:]" < VERSION)
+	source .github/bin/build_package.sh
+	build_packages
+' >/out/build.log 2>&1 || { echo "build_packages failed:"; tail -60 /out/build.log; exit 1; }
+cp pkg/target/*.rpm /out/
+"""
+    builder = docker.containers.run(
+        UBI_IMAGE,
+        command=["bash", "-c", script],
+        name="aql-fips-builder-{}".format(os.getpid()),
+        detach=True,
+        labels=labels,
+        volumes={
+            utils.absolute_path(".."): {"bind": "/aql-src", "mode": "ro"},
+            out_dir: {"bind": "/out", "mode": "rw"},
+        },
+    )
+
     try:
-        utils._get_docker_client().images.build(
-            path=utils.absolute_path("fips"), tag=CLIENT_IMAGE, rm=True
-        )
-    except Exception as e:
-        raise RuntimeError("building {} failed: {}".format(CLIENT_IMAGE, e)) from None
+        status = builder.wait(timeout=3600)
+        logs = builder.logs().decode(errors="replace")
+    finally:
+        builder.remove(force=True)
+
+    rpms = [f for f in os.listdir(out_dir) if f.endswith(".rpm")]
+
+    if status["StatusCode"] != 0 or len(rpms) != 1:
+        raise RuntimeError("building the el9 rpm failed:\n{}".format(logs[-6000:]))
+
+    return rpms[0]
 
 
 def remove_leftovers(client):
@@ -105,8 +152,8 @@ def remove_leftovers(client):
 
 
 class FipsTest(unittest.TestCase):
-    """aql built against RHEL 9's OpenSSL, run with that OpenSSL forced into FIPS mode. The server is Enterprise
-    Edition, not in FIPS mode: a FIPS-mode server needs the Federal Edition."""
+    """aql's el9 package, installed on RHEL 9.6 and run with its OpenSSL forced into FIPS mode. The server is
+    Enterprise Edition, not in FIPS mode: a FIPS-mode server needs the Federal Edition."""
 
     @classmethod
     def setUpClass(cls):
@@ -168,42 +215,48 @@ class FipsTest(unittest.TestCase):
         server.reload()
         server_ip = server.attrs["NetworkSettings"]["Networks"][network.name]["IPAddress"]
 
-        build_client_image()
+        rpm = build_rpm(docker, cls.dir, labels)
+
         cls.client = docker.containers.run(
-            CLIENT_IMAGE,
+            UBI_IMAGE,
             command="sleep infinity",
             name="aql-fips-client-{}".format(os.getpid()),
             detach=True,
             labels=labels,
             network=network.name,
-            volumes={
-                utils.absolute_path(".."): {"bind": "/aql-src", "mode": "ro"},
-                cls.dir: {"bind": "/certs", "mode": "ro"},
-            },
+            volumes={cls.dir: {"bind": "/work", "mode": "ro"}},
         )
         cls.addClassCleanup(cls.client.remove, force=True)
 
+        query = "rpm -q --qf '%{VERSION}' openssl-libs"
+        cls.openssl_before = cls.run_in_client(query, fips=False)[1]
+        rc, out = cls.run_in_client("dnf -y -q install /work/{} 2>&1".format(rpm), fips=False)
+        if rc != 0:
+            raise RuntimeError("installing {} failed:\n{}".format(rpm, out))
+        cls.openssl_after = cls.run_in_client(query, fips=False)[1]
+
+        # The PKI user's key, encrypted in the traditional PEM format and in PKCS#8.
         rc, out = cls.run_in_client(
-            "cp -a /aql-src /build && { make -C /build cleanall; make -C /build AQL_VERSION=fips-e2e; }"
-            " >/tmp/build.log 2>&1 || { tail -40 /tmp/build.log; exit 1; }",
+            "openssl rsa -in /work/{user}-key.pem -aes256 -traditional -passout pass:{pw} -out /tmp/traditional.pem"
+            " && openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -in /work/{user}-key.pem"
+            " -passout pass:{pw} -out /tmp/pkcs8.pem".format(user=PKI_USER, pw=KEY_PASSWORD),
             fips=False,
         )
         if rc != 0:
-            raise RuntimeError("building aql in {} failed:\n{}".format(CLIENT_IMAGE, out))
+            raise RuntimeError("encrypting the client key failed:\n{}".format(out))
 
         cls.tls = (
-            "--no-config-file -h {}:{}:{} --tls-enable --tls-cafile /certs/ca.pem"
-            " --tls-certfile /certs/{}.pem --tls-keyfile /certs/{}-key.pem"
-        ).format(server_ip, TLS_NAME, TLS_PORT, PKI_USER, PKI_USER)
+            "--no-config-file -h {}:{}:{} --tls-enable --tls-cafile /work/ca.pem --tls-certfile /work/{}.pem"
+        ).format(server_ip, TLS_NAME, TLS_PORT, PKI_USER)
 
     @classmethod
     def run_in_client(cls, cmd: str, fips: bool = True) -> tuple[int, str]:
         result = cls.client.exec_run(["sh", "-c", cmd], environment=FIPS_ENV if fips else {})
         return result.exit_code, result.output.decode(errors="replace")
 
-    def aql(self, args: str, fips: bool = True) -> tuple[int, str]:
+    def aql(self, args: str, fips: bool = True, key: str = "/work/{}-key.pem".format(PKI_USER)) -> tuple[int, str]:
         return self.run_in_client(
-            '/build/target/Linux-*/bin/aql {} {} -c "{}" </dev/null'.format(self.tls, args, SELECT_SEED),
+            'aql {} --tls-keyfile {} {} -c "{}" </dev/null'.format(self.tls, key, args, SELECT_SEED),
             fips=fips,
         )
 
@@ -212,8 +265,19 @@ class FipsTest(unittest.TestCase):
         self.assertEqual(self.run_in_client("openssl sha256 /dev/null")[0], 0)
         self.assertNotEqual(self.run_in_client("openssl md5 /dev/null")[0], 0)
 
+    def test_installing_aql_leaves_openssl_at_the_floor(self):
+        """The package accepts any OpenSSL 3, so it runs on the oldest one RHEL 9.6 ships."""
+        self.assertEqual(self.openssl_before, OPENSSL_FLOOR)
+        self.assertEqual(self.openssl_after, OPENSSL_FLOOR)
+
+    def test_aql_is_the_installed_package(self):
+        rc, out = self.run_in_client('rpm -qf --qf "%{NAME}" "$(readlink -f "$(command -v aql)")"', fips=False)
+
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out, "aerospike-aql")
+
     def test_aql_loads_the_container_openssl(self):
-        rc, out = self.run_in_client("ldd /build/target/Linux-*/bin/aql", fips=False)
+        rc, out = self.run_in_client('ldd "$(readlink -f "$(command -v aql)")"', fips=False)
 
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"libssl\.so\.3 => /(usr/)?lib64/libssl\.so\.3")
@@ -246,6 +310,30 @@ class FipsTest(unittest.TestCase):
         """Guards the refusal above: the server itself accepts the cipher."""
         rc, out = self.aql(
             "--auth PKI --tls-protocols TLSv1.2 --tls-cipher-suite " + NON_FIPS_CIPHER, fips=False
+        )
+
+        self.assertEqual(rc, 0, out)
+        self.assertIn(SEED_ROW, out)
+
+    def test_pkcs8_encrypted_key_loads(self):
+        """PKCS#8 with PBKDF2 and AES is FIPS-approved."""
+        rc, out = self.aql("--auth PKI --tls-keyfile-password " + KEY_PASSWORD, key="/tmp/pkcs8.pem")
+
+        self.assertEqual(rc, 0, out)
+        self.assertIn(SEED_ROW, out)
+
+    def test_traditional_encrypted_key_is_refused(self):
+        """The traditional PEM encryption derives the key with MD5, which FIPS mode refuses."""
+        rc, out = self.aql("--auth PKI --tls-keyfile-password " + KEY_PASSWORD, key="/tmp/traditional.pem")
+
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn(SEED_ROW, out)
+        self.assertIn("unsupported", out)
+
+    def test_the_same_traditional_key_loads_without_fips_mode(self):
+        """Guards the refusal above: the key and its password are good."""
+        rc, out = self.aql(
+            "--auth PKI --tls-keyfile-password " + KEY_PASSWORD, fips=False, key="/tmp/traditional.pem"
         )
 
         self.assertEqual(rc, 0, out)
