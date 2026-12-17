@@ -279,7 +279,9 @@ print_config_file_option()
                     "                      Default: OpenSSL's default suites\n");
 	fprintf(stdout, " --tls-keyfile=TLS_KEYFILE\n");
 	fprintf(stdout, "                      Path to the key for mutual authentication (if\n"
-                    "                      Aerospike Cluster is supporting it).\n");
+                    "                      Aerospike Cluster is supporting it). With OpenSSL in FIPS\n"
+                    "                      mode, an encrypted key must be PKCS#8: the traditional PEM\n"
+                    "                      encryption fails to load.\n");
 	fprintf(stdout, " --tls-keyfile-password=TLS_KEYFILE_PASSWORD\n");
 	fprintf(stdout, "                      Password to load protected tls-keyfile.\n"
                     "                      It can be one of the following:\n"

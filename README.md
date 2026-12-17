@@ -49,6 +49,15 @@ The aql binary will be in
 
 - `target/{target}/bin/aql`
 
+## FIPS 140-3
+
+aql uses the host's OpenSSL for TLS, certificates and random bytes. When that OpenSSL is in FIPS mode, TLS uses only FIPS-approved cipher suites. What else to know on a FIPS host:
+
+* **Log in with PKI** (`--auth PKI`). A password login hashes the password with bcrypt in the C client, outside OpenSSL's FIPS provider, and a server in FIPS mode refuses it.
+* **Encrypt a client key with PKCS#8**, for example `openssl pkcs8 -topk8 -v2 aes-256-cbc -in key.pem -out key-pkcs8.pem`. A key encrypted in the traditional PEM format (`Proc-Type: 4,ENCRYPTED`) derives its key with MD5, and fails to load in FIPS mode with `unsupported`.
+* **A record's digest is computed outside OpenSSL**, in the C client's own code: RIPEMD-160 of the record's set and key. It names the record, as the server expects, and doesn't protect data. The client's SHA-1 of a downloaded UDF module isn't used: `DESC MODULE` reads the module with an info command.
+* **Use the packages, not the Docker image.** The `aerospike/aerospike-aql` image is built on Ubuntu 24.04, whose OpenSSL has no FIPS provider.
+
 ## Running the tests
 
 The E2E tests start Aerospike servers and Secret Agents in Docker.
@@ -62,4 +71,11 @@ make test
 export FEATKEY=$(base64 < /path/to/features.conf)
 pipenv run pytest --disable-warnings test/secret_agent_server_test.py
 ```
+
+### Running the FIPS tests
+```
+export FEATKEY=$(base64 < /path/to/features.conf)
+make fips
+```
+Builds the el9 package from the working tree as the release workflow does, with `.github/bin/install_deps.sh` and `build_packages` in UBI 9.6, which takes several minutes. It installs the package into a clean UBI 9.6 container, whose OpenSSL stays at 3.2.2, and runs aql with that OpenSSL forced into FIPS mode, against a TLS server that requires client certificates. Set `AQL_FIPS_RPM` to the path of an el9 package to test that one instead. Not part of `make test`.
 

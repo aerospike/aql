@@ -24,6 +24,38 @@ function assert_dynamic_deps() {
 	return $fail
 }
 
+# Fails unless aql loads the host's OpenSSL, any release of it that the packages'
+# dependencies accept.
+function assert_system_openssl() {
+	local bin
+	bin="target/$(uname -s)-$(uname -m)/bin/aql"
+	local lib fail=0
+	local needed
+	needed=$(readelf -d "$bin" | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
+	for lib in libssl libcrypto; do
+		if ! grep -q "^$lib\.so" <<< "$needed"; then
+			echo "aql does not link $lib dynamically; it must load the host's OpenSSL" >&2
+			fail=1
+		fi
+	done
+
+	# awk rather than grep: on el8, OpenSSL 1.1.1 has no OPENSSL_3 symbol, and a
+	# grep that matches nothing would end the build under pipefail.
+	local above_floor
+	above_floor=$(readelf --dyn-syms -W "$bin" |
+		awk 'match($0, /OPENSSL_3\.[0-9]+/) { v = substr($0, RSTART, RLENGTH); if (v != "OPENSSL_3.0") print v }' |
+		sort -u | tr '\n' ' ')
+	if [ -n "$above_floor" ]; then
+		echo "aql needs OpenSSL symbols above 3.0 ($above_floor), but its packages accept any OpenSSL 3. Build against OpenSSL 3.0, or declare the minimum in pkg/Makefile and raise the floor here" >&2
+		fail=1
+	fi
+
+	if [ "$fail" -eq 0 ]; then
+		echo "assert_system_openssl: aql loads the host's OpenSSL"
+	fi
+	return $fail
+}
+
 # Fails unless aql is position independent, resolves and write-protects its
 # relocations at startup, and has stack protection and FORTIFY_SOURCE checks,
 # in its own code and in the C client's.
@@ -85,6 +117,7 @@ function build_packages() {
 	make
 
 	assert_dynamic_deps
+	assert_system_openssl
 	assert_hardening
 
 	echo "build_package.sh version: ${VERSION}"
