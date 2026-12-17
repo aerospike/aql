@@ -329,6 +329,10 @@ print_config_file_option()
   	fprintf(stdout, "                      server. Default: 16\n");
 	fprintf(stdout, " -o, --outputmode=mode\n");
 	fprintf(stdout, "                      Set the output mode. (json | table | raw | mute)\n");
+	fprintf(stdout, "                      In json, a map key that isn't a string is named by its\n"
+                    "                      text, as the raw mode prints it: \"7\" for the integer 7,\n"
+                    "                      and bytes in hex. A map with two keys of the same text,\n"
+                    "                      such as 7 and \"7\", is an array of [key, value] pairs.\n");
 	fprintf(stdout, "                      Default: table\n");
 	fprintf(stdout, " -n, --outputtypes    Disable outputting types for values (e.g., GeoJSON, JSON)\n");
 	fprintf(stdout, "                      to distinguish them from generic strings\n");
