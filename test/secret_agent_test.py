@@ -959,12 +959,13 @@ class SecretAgentOptionTest(unittest.TestCase):
         return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
 
     @parameterized.expand([("config_file", "--config-file"), ("only_config_file", "--only-config-file")])
-    def test_missing_named_config_file_is_reported(self, _, opt):
-        """The file the user named may have held the agent's CA file, so it is not skipped silently."""
+    def test_missing_named_config_file_stops(self, _, opt):
+        """The file the user named may have held the agent's CA file, so aql stops before using the password."""
         missing = os.path.join(self.dir, "missing.conf")
         out = self.run_with_home([opt, missing])
 
-        self.assertIn("Warning: cannot read config file {}: No such file or directory\n".format(missing), out)
+        self.assertIn("Error: cannot read config file {}: No such file or directory\n".format(missing), out)
+        self.assertNotIn(CONNECT_FAILED, out)
 
     def test_missing_default_config_file_is_not_reported(self):
         out = self.run_with_home(["--config-file", self.config("")])
@@ -973,13 +974,19 @@ class SecretAgentOptionTest(unittest.TestCase):
 
     @unittest.skipIf(os.geteuid() == 0, "root can read any file")
     def test_unreadable_config_file_is_reported(self):
-        port, _ = self.answering_agent()
+        port, requests = self.answering_agent()
         directory = self.include_directory({})
         path = os.path.join(directory, "agent.conf")
         write(path, '[secret-agent]\nsa-ca-file = "{}"\n'.format(self.missing), mode=0o000)
         rc, out = self.run_with_include_directory(directory, port)
 
-        self.assertIn("Warning: cannot read config file {}: Permission denied\n".format(path), out)
+        self.assertIn("Skipped config file {}: Permission denied\n".format(path), out)
+        self.assertIn(
+            "password in config file: not asking the secret agent for secrets:aql:pw, because config file {} "
+            "was skipped\n".format(path),
+            out,
+        )
+        self.assertEqual(requests, [])
 
     def test_tls_keyfile_password_not_fetched_without_tls(self):
         """The key is never used without --tls-enable, so an agent outage must not fail the run."""
@@ -1205,6 +1212,8 @@ class SecretAgentOptionTest(unittest.TestCase):
             " Aerospike Secret Agent used for 'secrets:<resource>:<key>' passwords.\n"
             " In a config file, set these in the [secret-agent] section as sa-address,\n"
             " sa-port, sa-timeout and sa-ca-file.\n"
+            " With --instance, a [secret-agent_<instance>] section replaces [secret-agent]\n"
+            " whole: none of its keys are kept, so repeat each one, sa-ca-file above all.\n"
             " --sa-address=HOST\n",
             out,
         )
