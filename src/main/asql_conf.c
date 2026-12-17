@@ -248,23 +248,35 @@ print_config_file_option()
 	// Deprecated
 	//fprintf(stdout, " --tls-encrypt-only   Disable TLS certificate verification.\n");
 	fprintf(stdout, " --tls-name=TLS_NAME\n");
-	fprintf(stdout, "                      Specify host tls name.\n");
+	fprintf(stdout, "                      TLS name for the hosts that don't give one in --host.\n"
+                    "                      The server's certificate should name it as a DNS or IP\n"
+                    "                      subject alternative name. A match on the certificate's\n"
+                    "                      CN alone still connects, with a deprecation warning.\n");
 	fprintf(stdout, " --tls-cafile=TLS_CAFILE\n");
 	fprintf(stdout, "                      Path to a trusted CA certificate file.\n");
 	fprintf(stdout, " --tls-capath=TLS_CAPATH.\n");
 	fprintf(stdout, "                      Path to a directory of trusted CA certificates.\n");
 	fprintf(stdout, " --tls-protocols=TLS_PROTOCOLS\n");
-	fprintf(stdout, "                      Set the TLS protocol selection criteria. This format\n"
-                    "                      is the same as Apache's SSLProtocol documented at http\n"
-                    "                      s://httpd.apache.org/docs/current/mod/mod_ssl.html#ssl\n"
-                    "                      protocol . If not specified the asadm will use ' -all\n"
-                    "                      +TLSv1.2' if has support for TLSv1.2,otherwise it will\n"
-                    "                      be ' -all +TLSv1'.\n");
+	fprintf(stdout, "                      TLS versions to offer: TLSv1, TLSv1.1, TLSv1.2, TLSv1.3,\n"
+                    "                      or all (TLS 1.0 to 1.3), separated by commas or spaces.\n"
+                    "                      A version without a prefix sets the list, and must come\n"
+                    "                      first. '+' or '-' before a version adds or removes it,\n"
+                    "                      as in \"TLSv1.2,+TLSv1.3\". Each connection uses the\n"
+                    "                      highest version that both aql and the server allow.\n"
+                    "                      TLSv1 and TLSv1.1 are deprecated, and Aerospike Database\n"
+                    "                      9.0.0 removes them.\n"
+                    "                      Default: TLSv1.2,+TLSv1.3\n");
 	fprintf(stdout, " --tls-cipher-suite=TLS_CIPHER_SUITE\n");
-	fprintf(stdout, "                     Set the TLS cipher selection criteria. The format is\n"
-                	"                     the same as Open_sSL's Cipher List Format documented\n"
-                	"                     at https://www.openssl.org/docs/man1.0.1/apps/ciphers.\n"
-                	"                     html\n");
+	fprintf(stdout, "                      Cipher suites to allow, separated by colons. For TLS 1.2\n"
+                    "                      and older, the format is OpenSSL's cipher list format,\n"
+                    "                      documented at\n"
+                    "                      https://docs.openssl.org/master/man1/openssl-ciphers/.\n"
+                    "                      For TLS 1.3, name suites that start with TLS_, such as\n"
+                    "                      TLS_AES_256_GCM_SHA384, without '!', '-' or '+'. A list\n"
+                    "                      with no TLS 1.3 suite leaves TLS 1.3 on OpenSSL's\n"
+                    "                      default suites, with a warning. A list of only TLS 1.3\n"
+                    "                      suites needs --tls-protocols=TLSv1.3.\n"
+                    "                      Default: OpenSSL's default suites\n");
 	fprintf(stdout, " --tls-keyfile=TLS_KEYFILE\n");
 	fprintf(stdout, "                      Path to the key for mutual authentication (if\n"
                     "                      Aerospike Cluster is supporting it).\n");
