@@ -19,6 +19,7 @@
 // Includes.
 //
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -518,9 +519,11 @@ asql_parse_value_as(char* s, asql_value* value, asql_value_type_t vtype)
 	switch (vtype) {
 		case ASQL_VALUE_TYPE_INT: {
 			char* end;
+			errno = 0;
 			int64_t val = strtoll(text, &end, 0);
 
-			if (end == text || *end) {
+			// A number beyond an int64 is ERANGE, and would be stored as INT64_MAX or INT64_MIN.
+			if (end == text || *end || errno != 0) {
 				fprintf(stderr, "Error!  Cannot cast \"%s\" to int!\n", text);
 				rv = -2;
 				break;

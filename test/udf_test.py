@@ -102,6 +102,14 @@ class AggregateTest(unittest.TestCase):
         out = aql("aggregate test2.sum_even_a() on test.agg", ["-u", utils.absolute_path("lua_c")])
         self.assertIn("UDF: Execution Error", out)
 
+    def test_reset_lua_userpath_reaches_the_lua_config(self):
+        """RESET once left the Lua config on the path it reset, where aql still found the module (TOOLS-4762)."""
+        out = aql("set lua_userpath {}; aggregate test2.sum_even_a() on test.agg; reset lua_userpath; "
+                  "aggregate test2.sum_even_a() on test.agg".format(LUA))
+
+        self.assertEqual(out.count("| 20 "), 1, out)
+        self.assertIn("UDF: Execution Error", out)
+
 
 class BackgroundExecuteTest(unittest.TestCase):
     """EXECUTE without a primary key starts a job on the server, which applies the UDF to each record it reaches."""

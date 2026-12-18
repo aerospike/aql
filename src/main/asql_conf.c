@@ -162,10 +162,12 @@ static struct option options[] =
 //
 static bool print_option(uint16_t i);
 static bool set(uint16_t i, char* value);
+static void option_apply(asql_config* c, size_t i);
 static char* safe_strdup(char* in, char* val);
+static bool parse_int(const char* str, long min, long max, int* val);
+static bool option_int(const char* opt, const char* str, long min, long max, int* val);
 
 static bool sa_parse_timeout(const char* str, int* timeout_ms);
-static bool parse_blob_limit(const char* str, int* limit);
 static const char* sa_expected(const char* name);
 static const char* sa_apply(asql_sa_config* sa, const char* address, const char* port);
 static void sa_set_cafile(asql_sa_config* sa, const char* path, const char* opt);
@@ -556,7 +558,10 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 				break;
 
 			case 'p':
-				base->port = atoi(optarg);
+				// The C client takes a 16-bit port, which a larger number wrapped around in.
+				if (! option_int("--port", optarg, 1, 65535, &base->port)) {
+					return false;
+				}
 				break;
 
 			case 'U':
@@ -648,7 +653,9 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 				break;
 
 			case 'z':
-				base->threadpoolsize = atoi(optarg);
+				if (! option_int("--threadpoolsize", optarg, INT_MIN, INT_MAX, &base->threadpoolsize)) {
+					return false;
+				}
 				break;
 
 			case 'o':
@@ -671,22 +678,29 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 				break;
 
 			case 'T':
-				base->timeout_ms = atoi(optarg);
+				if (! option_int("--timeout", optarg, INT_MIN, INT_MAX, &base->timeout_ms)) {
+					return false;
+				}
 				break;
 
 			case 1013:
-				base->socket_timeout_ms = atoi(optarg);
+				if (! option_int("--socket-timeout", optarg, INT_MIN, INT_MAX, &base->socket_timeout_ms)) {
+					return false;
+				}
 				break;
 
 			case 1020:
-				if (! parse_blob_limit(optarg, &base->blob_limit)) {
-					fprintf(stderr, "--blob-limit: invalid value \"%s\", expected a whole number of bytes, 0 or more\n",
-							optarg);
+				if (! option_int("--blob-limit", optarg, 0, INT_MAX, &base->blob_limit)) {
 					return false;
 				}
 				break;
 
 			case 'u':
+				if (! lua_userpath_fits(optarg)) {
+					fprintf(stderr, "--udfuser: path is longer than %d bytes\n", AS_CONFIG_PATH_MAX_LEN);
+					return false;
+				}
+
 				base->lua_userpath = safe_strdup(base->lua_userpath, optarg);
 				break;
 
@@ -966,36 +980,7 @@ option_set(asql_config* c, char* name, char* value)
 		return false;
 	}
 
-	// handle side effects if any
-	if (ASQL_SET_OPTION_IS_VAR(table[i], base.verbose)) {
-		as_log_set_level(c->base.verbose
-				? AS_LOG_LEVEL_TRACE
-				: AS_LOG_LEVEL_INFO);
-	}
-	else if (ASQL_SET_OPTION_IS_VAR(table[i], base.outputmode)) {
-		if (c->base.outputmode == JSON) {
-			g_renderer = &json_renderer;
-		}
-		else if (c->base.outputmode == TABLE) {
-			g_renderer = &table_renderer;
-		}
-		else if (c->base.outputmode == RAW) {
-			g_renderer = &raw_renderer;
-		}
-		else if (c->base.outputmode == MUTE) {
-			g_renderer = &no_renderer;
-		}
-	}
-	else if (ASQL_SET_OPTION_IS_VAR(table[i], base.lua_userpath)) {
-
-		as_config_lua lua;
-		as_config_lua_init(&lua);
-
-		// SET has taken the quotes off a quoted path.
-		snprintf(lua.user_path, sizeof(lua.user_path), "%s", c->base.lua_userpath);
-
-		aerospike_init_lua(&lua);
-	}
+	option_apply(c, i);
 	print_option(i);
 	return true;
 }
@@ -1034,8 +1019,16 @@ option_reset(asql_config* c, char* name)
 			return false;
 	}
 
+	option_apply(c, i);
 	print_option(i);
 	return true;
+}
+
+// True for a path the C client's Lua config can hold whole.
+bool
+lua_userpath_fits(const char* path)
+{
+	return strlen(path) <= AS_CONFIG_PATH_MAX_LEN;
 }
 
 bool
@@ -1124,16 +1117,13 @@ set(uint16_t i, char* value)
 			break;
 		}
 		case ASQL_SET_OPTION_TYPE_INT: {
-			// The whole value must be a decimal int, or the setting keeps its value.
-			char* end;
-			errno = 0;
-			long val = strtol(value, &end, 10);
+			// The whole value must be a decimal int that the setting's check, if any, takes, or the setting
+			// keeps its value.
+			int ival;
 
-			if (end == value || *end != 0 || errno != 0 || val < INT_MIN || val > INT_MAX) {
+			if (! parse_int(value, INT_MIN, INT_MAX, &ival)) {
 				return false;
 			}
-
-			int ival = (int)val;
 
 			if (table[i].validate && ! table[i].validate(&ival)) {
 				return false;
@@ -1169,6 +1159,43 @@ set(uint16_t i, char* value)
 			return false;
 	}
 	return true;
+}
+
+// The side effects of a setting's new value, whether SET or RESET gave it.
+static void
+option_apply(asql_config* c, size_t i)
+{
+	const asql_set_option* table = g_asql_set_option_table;
+
+	if (ASQL_SET_OPTION_IS_VAR(table[i], base.verbose)) {
+		as_log_set_level(c->base.verbose
+				? AS_LOG_LEVEL_TRACE
+				: AS_LOG_LEVEL_INFO);
+	}
+	else if (ASQL_SET_OPTION_IS_VAR(table[i], base.outputmode)) {
+		if (c->base.outputmode == JSON) {
+			g_renderer = &json_renderer;
+		}
+		else if (c->base.outputmode == TABLE) {
+			g_renderer = &table_renderer;
+		}
+		else if (c->base.outputmode == RAW) {
+			g_renderer = &raw_renderer;
+		}
+		else if (c->base.outputmode == MUTE) {
+			g_renderer = &no_renderer;
+		}
+	}
+	else if (ASQL_SET_OPTION_IS_VAR(table[i], base.lua_userpath)) {
+
+		as_config_lua lua;
+		as_config_lua_init(&lua);
+
+		// SET has taken the quotes off a quoted path, and refused one that doesn't fit.
+		snprintf(lua.user_path, sizeof(lua.user_path), "%s", c->base.lua_userpath);
+
+		aerospike_init_lua(&lua);
+	}
 }
 
 static bool
@@ -1291,6 +1318,13 @@ config_aql(toml_table_t* conftab, asql_config* c, const char* instance, char err
 
 		} else if (! strcasecmp("udfuser", name)) {
 			status = config_str(curtab, name, &c->base.lua_userpath);
+
+			if (status && ! lua_userpath_fits(c->base.lua_userpath)) {
+				snprintf(errbuf, ERR_BUF_SIZE,
+						"Invalid parameter value for `%s` in `%s` section: path is longer than %d bytes\n",
+						name, aql, AS_CONFIG_PATH_MAX_LEN);
+				return false;
+			}
 
 		} else {
 			fprintf(stderr, "Unknown parameter `%s` in `%s` section\n", name,
@@ -1843,6 +1877,35 @@ safe_strdup(char* in, char* val)
 	return strdup(val);
 }
 
+// False unless the whole string is a decimal integer from min to max. atoi() read "abc" as 0, and wrapped a number
+// beyond an int around.
+static bool
+parse_int(const char* str, long min, long max, int* val)
+{
+	char* end;
+	errno = 0;
+	long v = strtol(str, &end, 10);
+
+	if (end == str || *end != 0 || errno != 0 || v < min || v > max) {
+		return false;
+	}
+
+	*val = (int)v;
+	return true;
+}
+
+// A command-line number, refused with an error that names the option.
+static bool
+option_int(const char* opt, const char* str, long min, long max, int* val)
+{
+	if (parse_int(str, min, max, val)) {
+		return true;
+	}
+
+	fprintf(stderr, "%s: invalid value \"%s\", expected an integer from %ld to %ld\n", opt, str, min, max);
+	return false;
+}
+
 static bool
 sa_parse_number(const char* str, long max, long* val)
 {
@@ -1872,20 +1935,6 @@ sa_parse_timeout(const char* str, int* timeout_ms)
 	}
 
 	*timeout_ms = (int)val;
-	return true;
-}
-
-// A whole number of bytes, 0 or more, as --blob-limit takes.
-static bool
-parse_blob_limit(const char* str, int* limit)
-{
-	long val;
-
-	if (! sa_parse_number(str, INT_MAX, &val)) {
-		return false;
-	}
-
-	*limit = (int)val;
 	return true;
 }
 

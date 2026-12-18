@@ -111,6 +111,7 @@ static char* password_prompt(const char* opt, const char* prompt, size_t max_len
 static void password_trim(char* pw);
 static bool read_password(const asql_sa_config* sa, const char* opt, char** ptr, size_t max_len, bool first_line);
 static void add_tls_host(asql_config* c, as_config* config);
+static bool validate_lua_userpath(void* in);
 static bool int_not_negative(void* in);
 
 //=========================================================
@@ -152,7 +153,8 @@ main(int argc, char** argv)
 				isatty(STDOUT_FILENO) ? 32 : 0, int_not_negative),
 		ASQL_SET_OPTION_INT(base.timeout_ms, "TIMEOUT", "time in ms", 1000),
 		ASQL_SET_OPTION_INT(base.socket_timeout_ms, "SOCKET_TIMEOUT", "time in ms", -1),
-		ASQL_SET_OPTION_STRING(base.lua_userpath, "LUA_USERPATH", "<path>", "/opt/aerospike/usr/udf/lua", NULL),
+		ASQL_SET_OPTION_STRING(base.lua_userpath, "LUA_USERPATH", "<path>", "/opt/aerospike/usr/udf/lua",
+				validate_lua_userpath),
 
 		// Operation specific set options, not available at command line.
 		ASQL_SET_OPTION_INT(record_ttl_sec, "RECORD_TTL", "time in sec", 0),
@@ -356,7 +358,8 @@ asql_init(asql_config* c)
 		fprintf(stderr, "Warning: %s: ignored because no user is set\n", password_opt);
 	}
 
-	strcpy(config.lua.user_path, c->base.lua_userpath);
+	// config_init() refused a path that doesn't fit.
+	snprintf(config.lua.user_path, sizeof(config.lua.user_path), "%s", c->base.lua_userpath);
 	config.conn_timeout_ms = c->base.timeout_ms;
 	config.fail_if_not_connected = true;
 	config.use_services_alternate = c->base.use_services_alternate;
@@ -448,6 +451,18 @@ asql_shutdown(asql_config* c)
 
 	aerospike_destroy(g_aerospike);
 	fprintf(stdout, "\n");
+}
+
+// SET LUA_USERPATH: the C client's Lua config would cut a longer path short.
+static bool
+validate_lua_userpath(void* in)
+{
+	if (lua_userpath_fits(in)) {
+		return true;
+	}
+
+	fprintf(stderr, "LUA_USERPATH: path is longer than %d bytes\n", AS_CONFIG_PATH_MAX_LEN);
+	return false;
 }
 
 static void
