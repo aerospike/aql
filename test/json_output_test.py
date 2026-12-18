@@ -9,6 +9,7 @@ in every mode, apart from the record's key.
 """
 
 import json
+import re
 import time
 import unittest
 
@@ -33,6 +34,15 @@ MAPS = {
 # Bins whose names start with $ or a backslash (TOOLS-4794).
 ESCAPED_BINS = {"$blob": "not a blob", "\\b": 2, "c$": 3}
 
+# Doubles, which jansson writes as %.17g, as 0.10000000000000001 for 0.1 (TOOLS-4794).
+DOUBLES = {
+    "d": 0.1,
+    "l": [0.1, 1.5, 100.0, 1e-05, 1e17, 123456789.125, -2.5e-300],
+    "m": {"a": 0.1},
+    "s": "0.10000000000000001",
+}
+POINT = {"type": "Point", "coordinates": [123.4, -56.7]}
+
 # A record whose key is stored, with a bin named PK and one named \\PK (TOOLS-4794).
 PK_BINS = {"PK": "a bin", "\\PK": "b", "x": 1}
 
@@ -56,6 +66,8 @@ class JsonMapKeyTest(unittest.TestCase):
 
         utils.as_client.put(("test", SET_NAME, "escaped_bins"), ESCAPED_BINS, policy={"key": aerospike.POLICY_KEY_SEND})
         utils.as_client.put(("test", SET_NAME, "pk_bins"), PK_BINS, policy={"key": aerospike.POLICY_KEY_SEND})
+        utils.as_client.put(("test", SET_NAME, "doubles"), dict(DOUBLES, g=aerospike.GeoJSON(POINT)),
+                            policy={"key": aerospike.POLICY_KEY_SEND})
 
         try:
             utils.as_client.put(("test", SET_NAME, "collided"), {"m": COLLIDED}, policy={"key": aerospike.POLICY_KEY_SEND})
@@ -179,6 +191,22 @@ class JsonMapKeyTest(unittest.TestCase):
         self.assertIn('\nPK: "pk_bins"\n', "\n" + out)
         self.assertIn('\n\\PK: "a bin"\n', out)
         self.assertIn('\n\\\\PK: "b"\n', out)
+
+    def test_doubles_are_shortest(self):
+        """A double was written as %.17g: 0.1 as 0.10000000000000001, and GeoJSON's 123.4 as 123.40000000000001.
+        A string that looks like a number is kept as it is (TOOLS-4794)."""
+        out = self.run_select("json", "select * from test.{} where PK = 'doubles'".format(SET_NAME))
+        text = re.sub(r"\s+", "", out)
+
+        self.assertRegex(text, r'"d":0\.1[,}]')
+        self.assertIn('"l":[0.1,1.5,100.0,1e-5,1e17,123456789.125,-2.5e-300]', text)
+        self.assertIn('"m":{"a":0.1}', text)
+        self.assertIn('"s":"0.10000000000000001"', text)
+        self.assertIn('"coordinates":[123.4,-56.7]', text)
+
+        record = utils.json_documents(out)[-1][0][0]
+        self.assertEqual({k: record[k] for k in DOUBLES}, DOUBLES)
+        self.assertEqual(record["g"], {"$geojson": POINT})
 
     def test_raw_output_is_unchanged(self):
         self.assertIn("MAP('{7:80048, 8:78348, 12:77999}')", self.select("int_keys", "raw"))

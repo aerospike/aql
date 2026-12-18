@@ -19,6 +19,11 @@
 // Includes.
 //
 
+#include <ctype.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include <citrusleaf/cf_b64.h>
 #include <citrusleaf/cf_digest.h>
 
@@ -40,6 +45,7 @@
 typedef struct json_print_data_s {
 	int indent;
 	bool indented; /// This line was already indented
+	bool in_string; /// Between a string's quotes
 } json_print_data;
 
 typedef struct each_bin_data_s {
@@ -367,10 +373,45 @@ json_to_val(json_t* j)
 	return (as_val*) NULL; //&as_nil;
 }
 
-static int
-json_print_callback(const char* buffer, size_t size, void* udata)
+// The shortest text that reads back as the same double, as 0.1 rather than jansson's 0.10000000000000001, in
+// jansson's style otherwise: with a "." or an exponent, so it reads back as a real, as 100.0, with a value from 1
+// to 1e17 written in full, and an exponent without a "+" or leading zeros, as 1e-5 and 1e17.
+static void
+json_double_text(char* buf, size_t size, double value)
 {
-	json_print_data* data = (json_print_data*)udata;
+	asql_number_text(buf, size, value, AS_VECTOR_ELEMENT_TYPE_FLOAT64);
+
+	size_t len = strlen(buf);
+
+	if (strpbrk(buf, ".e") == NULL && len + 2 < size) {
+		memcpy(buf + len, ".0", 3);
+	}
+
+	char* e = strchr(buf, 'e');
+
+	if (e != NULL) {
+		char* exp = e + 1;
+		char* from = exp;
+
+		if (*from == '+') {
+			from++;
+		}
+		else if (*from == '-') {
+			exp++;
+			from++;
+		}
+
+		while (*from == '0' && from[1] != 0) {
+			from++;
+		}
+
+		memmove(exp, from, strlen(from) + 1);
+	}
+}
+
+static void
+json_print_chars(json_print_data* data, const char* buffer, size_t size)
+{
 	for (size_t i = 0; i < size; i++) {
 		if (!data->indented) {
 			print_indent(data->indent);
@@ -381,13 +422,41 @@ json_print_callback(const char* buffer, size_t size, void* udata)
 			data->indented = false;
 		}
 	}
+}
+
+// Prints what jansson writes, with each real number in its shortest text (json_double_text). jansson writes a
+// real in one call, as %.17g with a "." or an exponent, and a string's quotes each in a call of their own: a
+// quote inside a string is escaped, so a lone quote starts or ends one. Outside a string, text that starts with
+// a digit or "-" is a number, and one with a "." or an exponent is a real. A string's text, such as "0.5", is
+// written as it is.
+static int
+json_print_callback(const char* buffer, size_t size, void* udata)
+{
+	json_print_data* data = (json_print_data*)udata;
+
+	if (size == 1 && buffer[0] == '"') {
+		data->in_string = ! data->in_string;
+	}
+	else if (! data->in_string && size > 0 && size < 64 && (isdigit((unsigned char)buffer[0]) || buffer[0] == '-')
+			&& (memchr(buffer, '.', size) != NULL || memchr(buffer, 'e', size) != NULL)) {
+		char text[64];
+		memcpy(text, buffer, size);
+		text[size] = 0;
+
+		char num[64];
+		json_double_text(num, sizeof(num), strtod(text, NULL));
+		json_print_chars(data, num, strlen(num));
+		return 0;
+	}
+
+	json_print_chars(data, buffer, size);
 	return 0;
 }
 
 static void
 json_print_obj(json_t* obj, int indent)
 {
-	json_print_data data = { .indent = indent, .indented = false };
+	json_print_data data = { .indent = indent, .indented = false, .in_string = false };
 	json_dump_callback(obj, json_print_callback, &data,
 	JSON_INDENT(2) | JSON_PRESERVE_ORDER);
 }
@@ -509,17 +578,26 @@ each_map_entry(const as_val* key, const as_val* val, void* udata)
 	return add_named_entry((map_json*)udata, key, val);
 }
 
-// A vector as JSON: {"$vector": [<every value>], "type": "float32"}. An int32 is a JSON integer; a float is
-// the double that holds it exactly. NULL if a value has no JSON form, such as a NaN or an infinity, which JSON
-// can't hold: leaving it out would shift the values after it.
+// A vector as JSON: {"$vector": [<every value>], "type": "float32"}. An int32 is a JSON integer; a float is the
+// shortest number that reads back as the same value of its type, as table output shows it: 0.12 for the float32
+// nearest 0.12, rather than 0.11999999731779099, the double that holds it. NULL if a value has no JSON form, such
+// as a NaN or an infinity, which JSON can't hold: leaving it out would shift the values after it.
 static json_t*
 vector_to_json_t(const asql_vector* vec)
 {
 	json_t* values = json_array();
 
 	for (uint32_t i = 0; i < vec->dimensions; i++) {
-		json_t* value = vec->element_type == AS_VECTOR_ELEMENT_TYPE_INT32
-				? json_integer((json_int_t)vec->values[i]) : json_real(vec->values[i]);
+		json_t* value;
+
+		if (vec->element_type == AS_VECTOR_ELEMENT_TYPE_INT32) {
+			value = json_integer((json_int_t)vec->values[i]);
+		}
+		else {
+			char text[64];
+			asql_number_text(text, sizeof(text), vec->values[i], vec->element_type);
+			value = json_real(isfinite(vec->values[i]) ? strtod(text, NULL) : vec->values[i]);
+		}
 
 		if (json_array_append_new(values, value) != 0) {
 			json_decref(values);

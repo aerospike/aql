@@ -452,10 +452,11 @@ same_float16(const char* text, float value)
 	return same;
 }
 
-// The shortest text of a vector element that reads back as the same value of the element type, as 0.12 for
-// the float32 nearest 0.12, rather than 0.119999997.
-static void
-format_element(char* buf, size_t size, double value, as_vector_element_type type)
+// The shortest text of a number that reads back as the same value of the type, as 0.12 for the float32 nearest
+// 0.12, rather than 0.119999997, and 0.1 for the double nearest 0.1, rather than 0.10000000000000001. Used for
+// a vector's elements and, as FLOAT64, for a double in JSON output.
+void
+asql_number_text(char* buf, size_t size, double value, as_vector_element_type type)
 {
 	if (type == AS_VECTOR_ELEMENT_TYPE_INT32) {
 		snprintf(buf, size, "%.0f", value);
@@ -565,7 +566,7 @@ text_add_vector(text_buf* t, const asql_vector* vec, uint32_t limit, bool types)
 			text_add_str(t, ", ");
 		}
 
-		format_element(num, sizeof(num), vec->values[i], vec->element_type);
+		asql_number_text(num, sizeof(num), vec->values[i], vec->element_type);
 		text_add_str(t, num);
 	}
 

@@ -6,6 +6,7 @@ so a Lua UDF stores the vector's bytes with the vector type, and the server chec
 vector.
 """
 
+import re
 import struct
 import time
 import unittest
@@ -131,9 +132,18 @@ class VectorTest(unittest.TestCase):
 
     @parameterized.expand([(key,) for key in VECTORS])
     def test_json(self, key):
-        """Every value, whatever BLOB_LIMIT is: an int32 as an integer, a float as the double that holds it."""
+        """Every value, whatever BLOB_LIMIT is: an int32 as an integer, and a float as the shortest number that
+        reads back as the same value of its type."""
         element_type, values = VECTORS[key]
         out = self.aql("select v from test.{} where pk = '{}'".format(SET, key), ["-o", "json", "--blob-limit", "4"])
+        vector = utils.json_documents(out)[-1][0][0]["v"]
 
-        self.assertEqual(utils.json_documents(out)[-1][0][0]["v"],
-                         {"$vector": stored_values(element_type, values), "type": element_type})
+        self.assertEqual(sorted(vector), ["$vector", "type"])
+        self.assertEqual(vector["type"], element_type)
+        self.assertEqual(stored_values(element_type, vector["$vector"]), stored_values(element_type, values))
+
+    def test_json_floats_are_shortest(self):
+        """A float32 was the double that holds it: 0.11999999731779099 for the float32 nearest 0.12. It's now
+        written as table output shows it (TOOLS-4794)."""
+        out = self.aql("select v from test.{} where pk = 'f32'".format(SET), ["-o", "json"])
+        self.assertIn('"$vector":[0.12,-0.5,0.0331,0.87,0.002,-1.25,0.5,0.75,100.0,3.0]', re.sub(r"\s+", "", out))
