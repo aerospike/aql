@@ -20,6 +20,7 @@
 //
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -281,15 +282,217 @@ asql_bytes_language(as_bytes_type type)
 	}
 }
 
+// The name of a vector's element type, or NULL for a type aql doesn't know.
+static const char*
+vector_type_name(as_vector_element_type type)
+{
+	switch (type) {
+		case AS_VECTOR_ELEMENT_TYPE_FLOAT16:
+			return "float16";
+		case AS_VECTOR_ELEMENT_TYPE_INT32:
+			return "int32";
+		case AS_VECTOR_ELEMENT_TYPE_FLOAT32:
+			return "float32";
+		case AS_VECTOR_ELEMENT_TYPE_FLOAT64:
+			return "float64";
+		default:
+			return NULL;
+	}
+}
+
+bool
+asql_vector_decode(const as_bytes* bytes, asql_vector* out)
+{
+	as_error err;
+	as_vector_value* vec = as_vector_value_from_bytes(&err, bytes);
+
+	if (vec == NULL) {
+		return false;
+	}
+
+	const char* type = vector_type_name(vec->element_type);
+	double* values = type ? malloc(sizeof(double) * vec->dimensions) : NULL;
+	bool ok = values != NULL;
+
+	for (uint32_t i = 0; ok && i < vec->dimensions; i++) {
+		switch (vec->element_type) {
+			case AS_VECTOR_ELEMENT_TYPE_INT32:
+				values[i] = as_vector_value_get_int32(vec)[i];
+				break;
+			case AS_VECTOR_ELEMENT_TYPE_FLOAT32:
+				values[i] = as_vector_value_get_float32(vec)[i];
+				break;
+			case AS_VECTOR_ELEMENT_TYPE_FLOAT64:
+				values[i] = as_vector_value_get_float64(vec)[i];
+				break;
+			default:
+				break;
+		}
+	}
+
+	if (ok && vec->element_type == AS_VECTOR_ELEMENT_TYPE_FLOAT16) {
+		float* halves = malloc(sizeof(float) * vec->dimensions);
+
+		ok = halves != NULL && as_vector_value_get_float16_as_float(&err, vec, halves, vec->dimensions) == AEROSPIKE_OK;
+
+		for (uint32_t i = 0; ok && i < vec->dimensions; i++) {
+			values[i] = halves[i];
+		}
+
+		free(halves);
+	}
+
+	if (ok) {
+		out->element_type = vec->element_type;
+		out->type = type;
+		out->element_size = as_vector_element_type_size(vec->element_type);
+		out->dimensions = vec->dimensions;
+		out->values = values;
+	}
+	else {
+		free(values);
+	}
+
+	as_vector_value_destroy(vec);
+	return ok;
+}
+
+void
+asql_vector_destroy(asql_vector* vec)
+{
+	free(vec->values);
+	vec->values = NULL;
+}
+
+// Whether text read back as a float16 gives the same float16 as value.
+static bool
+same_float16(const char* text, float value)
+{
+	float values[2] = { strtof(text, NULL), value };
+	as_error err;
+	as_vector_value* vec = as_vector_value_new_float16_from_float(&err, values, 2);
+
+	if (vec == NULL) {
+		return false;
+	}
+
+	const uint16_t* halves = as_vector_value_get_float16(vec);
+	bool same = halves[0] == halves[1];
+
+	as_vector_value_destroy(vec);
+	return same;
+}
+
+// The shortest text of a vector element that reads back as the same value of the element type, as 0.12 for
+// the float32 nearest 0.12, rather than 0.119999997.
+static void
+format_element(char* buf, size_t size, double value, as_vector_element_type type)
+{
+	if (type == AS_VECTOR_ELEMENT_TYPE_INT32) {
+		snprintf(buf, size, "%.0f", value);
+		return;
+	}
+
+	int most = type == AS_VECTOR_ELEMENT_TYPE_FLOAT64 ? 17 : 9;
+
+	for (int digits = 1; digits <= most; digits++) {
+		snprintf(buf, size, "%.*g", digits, value);
+
+		bool same;
+
+		switch (type) {
+			case AS_VECTOR_ELEMENT_TYPE_FLOAT16:
+				same = same_float16(buf, (float)value);
+				break;
+			case AS_VECTOR_ELEMENT_TYPE_FLOAT32:
+				same = strtof(buf, NULL) == (float)value;
+				break;
+			default:
+				same = strtod(buf, NULL) == value;
+				break;
+		}
+
+		if (same) {
+			break;
+		}
+	}
+
+	// %g writes 100 at 1 digit as 1e+02: write a value from 1 to 1e17 in full, as 100.
+	if (strchr(buf, 'e') != NULL && value != 0) {
+		int exponent = (int)floor(log10(fabs(value)));
+
+		if (exponent >= 0 && exponent < 17) {
+			snprintf(buf, size, "%.*g", exponent + 1 > 17 ? 17 : exponent + 1, value);
+		}
+	}
+}
+
+// A vector as table and raw output show it: the element type and dimensions, then as many values as limit
+// bytes hold (at least one), then ... if there are more: VECTOR(float32[768]: 0.12, -0.5, ...). Without
+// types, only the values, as [0.12, -0.5, ...]. 0 shows every value.
+static void
+text_add_vector(text_buf* t, const asql_vector* vec, uint32_t limit, bool types)
+{
+	uint32_t shown = vec->dimensions;
+
+	if (limit != 0) {
+		uint32_t fit = limit / vec->element_size;
+
+		if (fit == 0) {
+			fit = 1;
+		}
+
+		if (fit < shown) {
+			shown = fit;
+		}
+	}
+
+	char num[64];
+
+	if (types) {
+		snprintf(num, sizeof(num), "VECTOR(%s[%u]: ", vec->type, vec->dimensions);
+		text_add_str(t, num);
+	}
+	else {
+		text_add_str(t, "[");
+	}
+
+	for (uint32_t i = 0; i < shown; i++) {
+		if (i > 0) {
+			text_add_str(t, ", ");
+		}
+
+		format_element(num, sizeof(num), vec->values[i], vec->element_type);
+		text_add_str(t, num);
+	}
+
+	if (shown < vec->dimensions) {
+		text_add_str(t, ", ...");
+	}
+
+	text_add_str(t, types ? ")" : "]");
+}
+
 // A blob as table and raw output show it: BLOB(0001ABFF), cut to limit bytes (0 for all) as
 // BLOB(779 B: 000A...), and with its language if one serialized it, as BLOB(java, ACED0005). Without types,
-// only the hex, after the size when cut. A HyperLogLog or a vector shows only its size, as HLL(779 B).
+// only the hex, after the size when cut. A HyperLogLog shows only its size, as HLL(779 B), and a vector its
+// values, or its size if it doesn't decode.
 static void
 text_add_bytes(text_buf* t, const as_bytes* bytes, uint32_t limit, bool types)
 {
 	static const char hex[] = "0123456789ABCDEF";
 	uint32_t size = as_bytes_size((as_bytes*)bytes);
 	char num[64];
+
+	if (bytes->type == AS_BYTES_VECTOR) {
+		asql_vector vec;
+
+		if (asql_vector_decode(bytes, &vec)) {
+			text_add_vector(t, &vec, limit, types);
+			asql_vector_destroy(&vec);
+			return;
+		}
+	}
 
 	if (bytes->type == AS_BYTES_HLL || bytes->type == AS_BYTES_VECTOR) {
 		snprintf(num, sizeof(num), "%s(%u B)", bytes->type == AS_BYTES_HLL ? "HLL" : "VECTOR", size);

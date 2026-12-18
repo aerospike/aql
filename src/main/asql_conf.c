@@ -339,12 +339,15 @@ print_config_file_option()
                     "                      same text, such as 7 and \"7\", is an array of [key, value]\n"
                     "                      pairs. A blob value is {\"$blob\": \"<base64>\"}, with a\n"
                     "                      \"type\" for one a language serialized, such as \"java\", and\n"
-                    "                      a HyperLogLog is {\"$hll\": \"<base64>\"}.\n");
+                    "                      a HyperLogLog is {\"$hll\": \"<base64>\"}. A vector is\n"
+                    "                      {\"$vector\": [<every value>], \"type\": \"float32\"}.\n");
 	fprintf(stdout, "                      Default: table\n");
 	fprintf(stdout, " -n, --outputtypes    Disable outputting types for values (e.g., GeoJSON, JSON)\n");
 	fprintf(stdout, "                      to distinguish them from generic strings\n");
 	fprintf(stdout, " --blob-limit=bytes   Show at most this many bytes of a blob in table and raw\n"
-                    "                      output, as BLOB(<size> B: <hex>...). 0 shows every byte.\n"
+                    "                      output, as BLOB(<size> B: <hex>...), and of a vector's\n"
+                    "                      values, as VECTOR(float32[768]: 0.12, -0.5, ...), at least\n"
+                    "                      one value. 0 shows every byte and value.\n"
                     "                      JSON output always shows every byte.\n"
                     "                      Default: 32 at a terminal, otherwise 0\n");
 	fprintf(stdout, " -T, --timeout=ms     Set the timeout (ms) for commands. Default: 1000\n");

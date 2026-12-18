@@ -23,6 +23,7 @@
 
 #include <aerospike/as_arraylist.h>
 #include <aerospike/as_bytes.h>
+#include <aerospike/as_vector_value.h>
 #include <aerospike/as_vector.h>
 #include <aerospike/as_error.h>
 
@@ -60,6 +61,15 @@ typedef struct {
 
 typedef char* asql_name;
 
+// A vector bin's elements as doubles, which hold every float16, int32, float32 and float64 value exactly.
+typedef struct asql_vector_s {
+	as_vector_element_type element_type;
+	const char* type;
+	uint32_t element_size;
+	uint32_t dimensions;
+	double* values;
+} asql_vector;
+
 
 //==========================================================
 // Public API.
@@ -72,4 +82,6 @@ void asql_free_value(void*);
 char* asql_val_str(const as_val* val);
 char* asql_bytes_str(const as_bytes* bytes, uint32_t limit, bool types);
 const char* asql_bytes_language(as_bytes_type type);
+bool asql_vector_decode(const as_bytes* bytes, asql_vector* vec);
+void asql_vector_destroy(asql_vector* vec);
 asql_value_type_t asql_value_type_from_type_name(char* str);
