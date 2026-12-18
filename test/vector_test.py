@@ -137,7 +137,9 @@ class VectorTest(unittest.TestCase):
 
         while True:
             try:
-                return aerospike.client({"hosts": [("127.0.0.1", cls.port)]}).connect()
+                # udf_put() copies a module into the client's Lua user path, which is the working directory
+                # unless set: keep the copy in this test's directory.
+                return aerospike.client({"hosts": [("127.0.0.1", cls.port)], "lua": {"user_path": cls.dir}}).connect()
             except aerospike.exception.AerospikeError:
                 if time.time() > deadline:
                     raise
