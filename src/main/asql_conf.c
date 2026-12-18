@@ -340,7 +340,8 @@ print_config_file_option()
                     "                      pairs. A blob value is {\"$blob\": \"<base64>\"}, with a\n"
                     "                      \"type\" for one a language serialized, such as \"java\", and\n"
                     "                      a HyperLogLog is {\"$hll\": \"<base64>\"}. A vector is\n"
-                    "                      {\"$vector\": [<every value>], \"type\": \"float32\"}.\n");
+                    "                      {\"$vector\": [<every value>], \"type\": \"float32\"}, and\n"
+                    "                      GeoJSON is {\"$geojson\": {\"type\": \"Point\", ...}}.\n");
 	fprintf(stdout, "                      Default: table\n");
 	fprintf(stdout, " -n, --outputtypes    Disable outputting types for values (e.g., GeoJSON, JSON)\n");
 	fprintf(stdout, "                      to distinguish them from generic strings\n");
