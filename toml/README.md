@@ -14,5 +14,6 @@ aql's copy of [tomlc99](https://github.com/cktan/tomlc99), the TOML parser that 
 | `Makefile` | `EXT_CFLAGS` | aql's Makefile passes its hardening flags (stack protection, `_FORTIFY_SOURCE`, PIC) to the library. | TOOLS-4752 (aerospike/aql#122) |
 | `toml.c` | `toml_parse_file()` reads at most `TOML_FILE_MAX` (4 MiB), growing its buffer geometrically | A file such as `/dev/zero`, or a pipe that never ends, was read until memory ran out. | TOOLS-4794 |
 | `toml.c` | `toml_parse_file()` refuses a NUL byte | `toml_parse()` stops at the first NUL, so whatever followed it, such as an `[include]` or `[secret-agent]` section, was passed over without an error. | TOOLS-4794 |
+| `toml.c` | Buffers that held the file's text are wiped before they're freed: the read buffer, each raw value (`xfree_kval()`, `xfree_arr()`), `normalize_string()`'s output on an error, and the tail `kill_line_ending_backslash()` moves past. The read buffer and `normalize_string()`'s output grow with `malloc()` and a copy, not `realloc()` | A config file may hold a password, and a freed buffer kept it in memory. `realloc()` can move a buffer and leave the old copy behind. | TOOLS-4794 |
 
 Other Aerospike tools that carry the same file likely have the same bugs.

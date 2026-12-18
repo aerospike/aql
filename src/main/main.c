@@ -650,6 +650,10 @@ password_file(const char* opt, const char* path, size_t max_len, bool first_line
 		return NULL;
 	}
 
+	// stdio's own buffer would keep the file's text after fclose(): this one is wiped.
+	char iobuf[4096];
+	setvbuf(fh, iobuf, _IOFBF, sizeof(iobuf));
+
 	// Room for a trailing \r\n and one byte more, so an over-long value is
 	// caught without reading the rest of the file.
 	size_t cap = max_len + 3;
@@ -658,6 +662,7 @@ password_file(const char* opt, const char* path, size_t max_len, bool first_line
 	if (pw == NULL) {
 		fprintf(stderr, "%s: out of memory reading file %s\n", opt, path);
 		fclose(fh);
+		wipe(iobuf, sizeof(iobuf));
 		return NULL;
 	}
 
@@ -677,6 +682,7 @@ password_file(const char* opt, const char* path, size_t max_len, bool first_line
 	bool failed = ferror(fh) != 0;
 
 	fclose(fh);
+	wipe(iobuf, sizeof(iobuf));
 
 	if (failed) {
 		fprintf(stderr, "%s: cannot read file %s: %s\n", opt, path,

@@ -3,6 +3,7 @@ and secret values in output. No server or Secret Agent needed."""
 
 import base64
 import itertools
+import json
 import os
 import shutil
 import socket
@@ -82,6 +83,23 @@ class ConfigFileTest(unittest.TestCase):
 
         self.assertIn(CONNECT_FAILED, out)
         self.assertNotIn("Unknown parameter", out)
+
+    @parameterized.expand([("basic", '"""'), ("literal", "\'\'\'")])
+    def test_multiline_password_with_line_ending_backslash(self, _, quotes):
+        """A multi-line string drops a backslash at a line's end and the whitespace after it. The parser's
+        buffers are wiped now, and grown without realloc() (TOOLS-4794); the value read is the same. The key is
+        long and the file over 1000 bytes, so both buffers grow."""
+        key = "k" * 150
+        port, requests = self.answering_agent()
+        config = self.config(
+            "# {}\n[secret-agent]\nsa-port = {}\n[cluster]\nuser = \"admin\"\n"
+            "password = {q}secrets:aql:\\\n    {}{q}\n".format("x" * 5000, port, key, q=quotes)
+        )
+        self.run_aql(["--only-config-file", config])
+
+        self.assertEqual(len(requests), 1, requests)
+        body = json.loads(requests[0][8:])
+        self.assertEqual((body["Resource"], body["SecretKey"]), ("aql", key))
 
     # A config file that must be read.
 

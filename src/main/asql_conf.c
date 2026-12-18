@@ -1928,11 +1928,17 @@ config_from_file(asql_config* c, const char* instance, const char* fname, int le
 		return config_open_failed(c, fname, kind, errno);
 	}
 
+	// The file may hold a password, and stdio's own buffer would keep its text after fclose(): this one is
+	// wiped.
+	char iobuf[4096];
+	setvbuf(fp, iobuf, _IOFBF, sizeof(iobuf));
+
 	char errbuf[ERR_BUF_SIZE] = {""};
 	toml_table_t* conftab = toml_parse_file(fp, errbuf, ERR_BUF_SIZE);
 	bool status = false;
 
 	fclose(fp);
+	wipe(iobuf, sizeof(iobuf));
 
 	if (! conftab) {
 		// errbuf says why it didn't parse.
