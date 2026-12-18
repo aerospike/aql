@@ -58,9 +58,9 @@ class JsonMapKeyTest(unittest.TestCase):
         """The server orders integer keys first, so the string keys were lost too."""
         self.assertEqual(self.json_bin("mixed_keys"), {"2": "two", "a": 1, "c": 3})
 
-    def test_bytes_key_is_named_in_hex(self):
-        """As raw output prints the key, and as JSON output prints a bytes value."""
-        self.assertEqual(self.json_bin("bytes_key"), {"01 FF": "blob"})
+    def test_bytes_key_is_named_as_aql_prints_it(self):
+        """As BLOB(01FF), so it can't be named as a string key is (TOOLS-4763)."""
+        self.assertEqual(self.json_bin("bytes_key"), {"BLOB(01FF)": "blob"})
 
     def test_nested_map(self):
         self.assertEqual(self.json_bin("nested"), {"outer": {"3": "three", "s": "x"}})
