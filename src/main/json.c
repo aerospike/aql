@@ -157,8 +157,9 @@ json_obj_add_as_record(json_t* obj, as_record* rec, bool metadata, bool no_bins)
 			as_bytes b;
 			as_bytes_init_wrap(&b, rec->key.digest.value,
 					CF_DIGEST_KEY_SZ, false);
-			json_object_set_new(obj, "digest",
-					json_string(removespaces(as_val_tostring(&b))));
+			char* digest = removespaces(as_val_tostring(&b));
+			json_object_set_new(obj, "digest", json_string(digest));
+			free(digest);
 		}
 	}
 
@@ -263,17 +264,13 @@ as_json_arg(char* arg, asql_value_type_t vtype)
 		// Let asql deal with base type. JSON only to pass nested types
 		return NULL;
 	}
-	else if ((ASQL_VALUE_TYPE_LIST == vtype) && !json_is_array(root)) {
-		return NULL;
-	}
-	else if ((ASQL_VALUE_TYPE_MAP == vtype) && !json_is_object(root)) {
-		return NULL;
-	}
-	else {
+
+	if (! ((ASQL_VALUE_TYPE_LIST == vtype) && !json_is_array(root)) &&
+			! ((ASQL_VALUE_TYPE_MAP == vtype) && !json_is_object(root))) {
 		val = json_to_val(root);
-		json_decref(root);
 	}
 
+	json_decref(root);
 	return val;
 }
 

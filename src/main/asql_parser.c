@@ -185,6 +185,7 @@ aql_parse_insert(tokenizer* tknzr)
 	if (p->key.type == AS_DOUBLE) {
 		char* err_msg = "PK cannot be floating point value";
 		g_renderer->render_error(-1, err_msg, NULL);
+		free(p);
 		goto ERROR;
 	}
 

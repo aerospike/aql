@@ -188,17 +188,22 @@ main(int argc, char** argv)
 	bool print_only = false;
 
 	if (! config_init(&conf, argc, argv, &cmd, &fname, &print_only)) {
+		option_free(asql_set_option_table);
+		config_free(&conf);
 		return -1;
 	}
 
 	if (print_only) {
 		// Already displayed required information like help and version
+		option_free(asql_set_option_table);
+		config_free(&conf);
 		return 0;
 	}
 
 	g_config = &conf;
 	
 	if (! asql_init(g_config)) {
+		option_free(asql_set_option_table);
 		config_free(&conf);
 		return -1;
 	}
@@ -324,13 +329,13 @@ asql_init(asql_config* c)
 	// With --instance, no host is set unless its cluster section sets one.
 	if (! c->base.host) {
 		fprintf(stderr, "Error -1: Not able to connect to any cluster: no host is set\n");
-		return false;
+		return asql_init_failed(c, &config);
 	}
 
 
 	if (! as_config_add_hosts(&config, c->base.host, c->base.port)) {
 		printf("Invalid host(s) %s\n", c->base.host);
-		return false;
+		return asql_init_failed(c, &config);
 	}
 
 	if (c->base.tls_name) {
@@ -478,11 +483,13 @@ asql_init(asql_config* c)
 	return true;
 }
 
-// Wipes what asql_init() read of a password before it fails.
+// Wipes what asql_init() read of a password before it fails, and frees the client config, which aerospike_init()
+// hasn't taken yet.
 static bool
 asql_init_failed(asql_config* c, as_config* config)
 {
 	wipe(config->password, sizeof(config->password));
+	as_config_destroy(config);
 	password_free(c->base.tls.keyfile_pw);
 	c->base.tls.keyfile_pw = NULL;
 	return false;

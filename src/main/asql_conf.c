@@ -839,9 +839,20 @@ config_free(asql_config* conf)
 	}
 
 	password_free(base->password);
+	free(base->auth_mode);
 
-	// Tls ownership is passed to as_config.tls so that would
-	// free it up under aerospike_destroy.
+	// asql_init() passes the TLS settings to the client, which frees them, and empties them here. Before then,
+	// as when aql stops early, they're freed here.
+	free(base->tls.cafile);
+	free(base->tls.capath);
+	free(base->tls.protocols);
+	free(base->tls.cipher_suite);
+	free(base->tls.cert_blacklist);
+	free(base->tls.keyfile);
+	password_free(base->tls.keyfile_pw);
+	free(base->tls.certfile);
+	memset(&base->tls, 0, sizeof(base->tls));
+
 	if (base->lua_userpath) {
 		free(base->lua_userpath);
 	}

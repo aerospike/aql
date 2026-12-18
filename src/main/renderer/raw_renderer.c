@@ -241,8 +241,9 @@ render(const as_val* val, void* view)
 						as_bytes_init_wrap(&b, p_rec->key.digest.value,
 								CF_DIGEST_KEY_SZ, false);
 						as_string digest;
+						// The string is the digest's text, which as_string_destroy() frees.
 						as_string_init(&digest,
-								removespaces(as_val_tostring(&b)), false);
+								removespaces(as_val_tostring(&b)), true);
 						each_bin(COL_NAME_META_DIGEST, (as_val*)&digest,
 									self);
 						as_string_destroy(&digest);
