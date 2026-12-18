@@ -6,7 +6,7 @@ import unittest
 import aerospike
 
 import utils
-from secret_agent_server_test import SERVER_IMAGE, SERVER_TAG, admin_client, feature_key, pid_alive
+from secret_agent_server_test import SERVER_IMAGE, SERVER_TAG, admin_client, feature_key, pid_alive, put_once_permitted
 from secret_agent_test import closed_port, make_ca, make_leaf, write
 
 # The release workflow builds and install-tests the el9 package in this image. Its openssl-libs is 3.2.2, and
@@ -209,7 +209,8 @@ class FipsTest(unittest.TestCase):
         writer = aerospike.client(
             {"hosts": [("127.0.0.1", port)], "user": PASSWORD_USER, "password": PASSWORD}
         ).connect()
-        writer.put(("test", "fips", "seed"), {"a": 7}, policy={"key": aerospike.POLICY_KEY_SEND})
+        # The user was given read-write just above.
+        put_once_permitted(writer, ("test", "fips", "seed"), {"a": 7})
         writer.close()
 
         server.reload()
