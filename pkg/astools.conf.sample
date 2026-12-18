@@ -144,6 +144,9 @@
                                     # if connecting to large size cluster
 # outputmode = "table"              # Can be one of the json/table/raw/mute
 # outputtypes = true                # Prints the bin type (map/list/sorted map)
+# blob-limit = 32                   # Shows at most this many bytes of a blob in
+                                    # table and raw output; 0 shows them all.
+                                    # Default: 32 at a terminal, otherwise 0
 # timeout = 1000                    # in ms for all request
 # socket-timeout = 1000             # in ms for all request
 # udfuser = "/opt/aerospike/usr"

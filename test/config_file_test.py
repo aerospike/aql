@@ -71,6 +71,18 @@ class ConfigFileTest(unittest.TestCase):
         rc, out = self.run_aql(["--only-config-file", config] + args)
         return rc, out, requests
 
+    def test_sample_offers_blob_limit(self):
+        """The [aql] section of astools.conf.sample offers blob-limit, and aql reads it uncommented (TOOLS-4794)."""
+        with open(utils.absolute_path("..", "pkg", "astools.conf.sample")) as f:
+            sample = f.read()
+
+        aql = sample[sample.index("\n[aql]\n"):sample.index("\n[aql_secure]\n")]
+        line = next(line for line in aql.splitlines() if line.startswith("# blob-limit = "))
+        rc, out = self.run_aql(["--only-config-file", self.config("[aql]\n" + line[2:] + "\n")])
+
+        self.assertIn(CONNECT_FAILED, out)
+        self.assertNotIn("Unknown parameter", out)
+
     # A config file that must be read.
 
     @parameterized.expand([("config_file", "--config-file"), ("only_config_file", "--only-config-file")])
