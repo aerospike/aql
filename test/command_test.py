@@ -534,6 +534,41 @@ class CommandFileTest(unittest.TestCase):
         self.assert_ran(out.stdout.decode(), "quoted")
 
 
+class TableCellTest(unittest.TestCase):
+    """Table cells hold their whole value; they were cut at 254 characters, with no mark (TOOLS-4772)."""
+
+    LONG = "x" * 300
+    BYTES = bytes(range(256)) * 3 + bytes(11)
+
+    @classmethod
+    def setUpClass(cls):
+        utils.as_client.put((NS, "cells", "k"), {"s": cls.LONG, "b": bytearray(cls.BYTES)},
+                            policy={"key": aerospike.POLICY_KEY_SEND})
+
+    def test_long_string(self):
+        out = aql("select s from test.cells where pk = 'k'")
+
+        self.assertIn('| "{}" |'.format(self.LONG), out)
+
+    def test_blob_at_blob_limit_0(self):
+        """BLOB_LIMIT 0 shows every byte, and the table now does too."""
+        out = aql("select b from test.cells where pk = 'k'", ["--blob-limit", "0"])
+
+        self.assertIn("| BLOB({}) |".format(self.BYTES.hex().upper()), out)
+
+    def test_more_bins_than_columns(self):
+        """A table has 64 columns: a query naming more shows the first 64. The names past 64 were written past the
+        end of the table's columns."""
+        bins = ",".join("b{}".format(i) for i in range(1, 66)) + ",s"
+        out = utils.run_aql(SERVER + ["-c", "select {} from test.cells".format(bins)], timeout=60)
+        text = out.stdout.decode()
+
+        self.assertEqual(out.returncode, 0, text)
+        header = next(line for line in text.splitlines() if line.startswith("| b1 "))
+        self.assertEqual(header.count("|"), 65)
+        self.assertIn("1 row in set", text)
+
+
 class OutputModeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

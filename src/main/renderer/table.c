@@ -53,17 +53,14 @@
 // Maximum number of columns.
 #define TABLE_COLS_MAX 64
 
-// Maximum number of chars in a cell.
-#define TABLE_CELL_MAX 256
-
-
 /**
  * Represents a table column. The column contains
- * a value and the width (strlen of value).
+ * a value and the width (strlen of value). The value is the cell's own copy,
+ * whole, or NULL for an empty cell.
  */
 typedef struct table_col_s {
 
-	char value[TABLE_CELL_MAX];
+	char* value;
 	uint32_t width;
 
 } table_col;
@@ -144,29 +141,47 @@ renderer table_renderer = {
 // Local Helpers.
 //
 
+// Sets a cell to its own copy of str, whole, or to empty for NULL.
+static void
+cell_set(table_col* cell, const char* str)
+{
+	free(cell->value);
+	cell->value = str ? strdup(str) : NULL;
+	cell->width = cell->value ? (uint32_t)strlen(cell->value) : 0;
+}
+
+// Empties every header and body cell, freeing their values.
+static void
+clear(table* self)
+{
+	for (int c = 0; c < TABLE_COLS_MAX; c++) {
+		free(self->cols[c].value);
+		self->cols[c].value = NULL;
+		self->cols[c].width = 0;
+
+		for (int r = 0; r < TABLE_ROWS_MAX; r++) {
+			free(self->rows[r].cols[c].value);
+			self->rows[r].cols[c].value = NULL;
+			self->rows[r].cols[c].width = 0;
+		}
+	}
+
+	self->rows_count = 0;
+	self->cols_count = 0;
+}
+
 static void*
 view_new(const as_node* node)
 {
-	table* self = (table*)malloc(sizeof(table));
+	// Zeroed: every cell starts empty, with a NULL value.
+	table* self = (table*)calloc(1, sizeof(table));
 	if (!self) {
 		return NULL;
 	}
 
 	self->start = cf_getms();
-	self->rows_total = 0;
-	self->rows_count = 0;
-	self->cols_count = 0;
 	self->node = (as_node*)node;
 	pthread_mutex_init(&self->l, 0);
-
-	for (int c = 0; c < TABLE_COLS_MAX; c++) {
-		self->cols[c].value[0] = '\0';
-		self->cols[c].width = 0;
-		for (int r = 0; r < TABLE_ROWS_MAX; r++) {
-			self->rows[r].cols[c].value[0] = '\0';
-			self->rows[r].cols[c].width = 0;
-		}
-	}
 
 	return self;
 }
@@ -175,6 +190,7 @@ static void
 view_destroy(void* self)
 {
 	if (self) {
+		clear((table*)self);
 		free(self);
 	}
 }
@@ -195,14 +211,14 @@ static void
 view_set_cols(as_vector *bnames, void* view)
 {
 	table* self = (table*)view;
+	uint32_t count = bnames->size < TABLE_COLS_MAX ? bnames->size : TABLE_COLS_MAX;
 
-	for (uint16_t i = 0; i < bnames->size; i++) {
+	for (uint32_t i = 0; i < count; i++) {
 		char* bname = as_vector_get_ptr(bnames, i);
-		uint32_t len = strlen(bname);
-		as_strncpy(self->cols[i].value, bname, len + 1);
-		self->cols[i].width = len + 1;
+		cell_set(&self->cols[i], bname);
+		self->cols[i].width++;
 	}
-	self->cols_count = bnames->size;
+	self->cols_count = count;
 }
 
 static bool
@@ -419,7 +435,7 @@ each_bin(const char* name, const as_val* val, void* udata)
 	// First, we will use the bin name to find a matching column.
 	// a -1 indicates the column does not exist.
 	for (int i = 0; i < self->cols_count; i++) {
-		if (strcmp(self->cols[i].value, name) == 0) {
+		if (self->cols[i].value && strcmp(self->cols[i].value, name) == 0) {
 			col = i;
 			break;
 		}
@@ -430,22 +446,7 @@ each_bin(const char* name, const as_val* val, void* udata)
 	if (col == -1) {
 		if (self->cols_count < TABLE_COLS_MAX) {
 			col = self->cols_count;
-
-			uint32_t len = name ? (uint32_t)strlen(name): 0;
-
-			if (len > TABLE_CELL_MAX - 2) {
-				len = TABLE_CELL_MAX - 2;
-			}
-
-			// as_strncpy() guarantees null termination while strncpy() does not.
-			// Do not call as_strncpy() for NULL strings
-
-			uint32_t name_sz = name ? len + 1: 0;
-
-			if (name) {
-				as_strncpy(self->cols[col].value, name, name_sz);
-			}
-			self->cols[col].width = len;
+			cell_set(&self->cols[col], name);
 			self->cols_count++;
 		}
 	}
@@ -454,30 +455,16 @@ each_bin(const char* name, const as_val* val, void* udata)
 	// the column.
 	if (col != -1) {
 
-		char* str = asql_val_str(val);
+		// The cell takes the string asql_val_str() allocated, whole.
+		table_col* cell = &self->rows[row].cols[col];
 
-		uint32_t len = str ? (uint32_t)strlen(str): 0;
+		free(cell->value);
+		cell->value = asql_val_str(val);
+		cell->width = cell->value ? (uint32_t)strlen(cell->value) : 0;
 
-		if (len > TABLE_CELL_MAX - 2) {
-			len = TABLE_CELL_MAX - 2;
+		if (cell->width > self->cols[col].width) {
+			self->cols[col].width = cell->width;
 		}
-
-		// as_strncpy() guarantees null termination while strncpy() does not.
-		// Do not call as_strncpy() for NULL strings
-
-		uint32_t str_sz = str ? len + 1: 0;
-
-		if (str) {
-			as_strncpy(self->rows[row].cols[col].value, str, str_sz);
-		}
-
-		self->rows[row].cols[col].width = len;
-
-		if (self->rows[row].cols[col].width > self->cols[col].width) {
-			self->cols[col].width = self->rows[row].cols[col].width;
-		}
-
-		free(str);
 	}
 
 	return true;
@@ -520,7 +507,7 @@ flush(table* self)
 		// header
 		for (int c = 0; c < self->cols_count; c++) {
 			fprintf(stdout, "| %-*s ", self->cols[c].width,
-			        self->cols[c].value);
+			        self->cols[c].value ? self->cols[c].value : "");
 		}
 		fprintf(stdout, "|\n");
 
@@ -530,24 +517,13 @@ flush(table* self)
 		for (int r = 0; r < self->rows_count; r++) {
 			for (int c = 0; c < self->cols_count; c++) {
 				fprintf(stdout, "| %-*s ", self->cols[c].width,
-				        self->rows[r].cols[c].value);
+				        self->rows[r].cols[c].value ? self->rows[r].cols[c].value : "");
 			}
 			fprintf(stdout, "|\n");
 		}
 
 		line(self);
-
-		self->rows_count = 0;
-		self->cols_count = 0;
-
-		for (int c = 0; c < TABLE_COLS_MAX; c++) {
-			self->cols[c].value[0] = '\0';
-			self->cols[c].width = 0;
-			for (int r = 0; r < TABLE_ROWS_MAX; r++) {
-				self->rows[r].cols[c].value[0] = '\0';
-				self->rows[r].cols[c].width = 0;
-			}
-		}
+		clear(self);
 
 		return true;
 	}
