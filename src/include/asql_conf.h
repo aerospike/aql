@@ -41,5 +41,7 @@ bool option_reset(struct asql_config* c, char* name);
 bool option_get(struct asql_config* c, char* name);
 void print_option_help();
 
+bool lua_userpath_fits(const char* path);
+
 void wipe(void* buf, size_t size);
 void password_free(char* pw);
