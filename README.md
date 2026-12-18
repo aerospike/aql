@@ -74,7 +74,7 @@ pipenv run pytest --disable-warnings test/secret_agent_server_test.py
 
 ### Running the tests against another server version
 
-The suites that start a Community Edition server use `aerospike/aerospike-server:latest`. Set `AEROSPIKE_VERSION` to another tag of that image to test against it. `make test-server` runs only those suites:
+Most suites start a single-node Enterprise Edition server from `aerospike/aerospike-server-enterprise:latest`, with the evaluation feature key the image carries in `/etc/aerospike/features.conf`, so they need no `FEATKEY`. Set `AEROSPIKE_VERSION` to another tag of that image to test against it. `make test-server` runs only those suites:
 ```
 AEROSPIKE_VERSION=8.1 make test-server
 ```

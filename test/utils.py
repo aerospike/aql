@@ -13,8 +13,9 @@ import aerospike
 import docker
 
 SET_NAME = "aql-tests"
-# The aerospike/aerospike-server (Community Edition) tag that run_containers starts, such as "8.1". CI sets
-# it for each supported server version; unset, the suites use the newest release.
+# The aerospike/aerospike-server-enterprise tag that run_containers starts, such as "8.1". CI sets it for each
+# supported server version; unset, the suites use the newest release. The server runs with the evaluation feature
+# key that each Enterprise Edition image carries in /etc/aerospike/features.conf, which allows a single node.
 AEROSPIKE_VERSION = os.environ.get("AEROSPIKE_VERSION") or "latest"
 PORT = 10000
 SERVER_IP = "127.0.0.1"
@@ -101,7 +102,7 @@ def run_containers(
 
     client = _get_docker_client()
     version = version or AEROSPIKE_VERSION
-    image = "aerospike/aerospike-server:{}".format(version)
+    image = "aerospike/aerospike-server-enterprise:{}".format(version)
 
     _init_work_dir()
 
@@ -326,13 +327,13 @@ def json_documents(output: str) -> list:
     return documents
 
 
-def server_version() -> tuple[int, int]:
-    """The major and minor version of the server that as_client is connected to, as in (8, 1)."""
+def server_version() -> tuple[int, int, int]:
+    """The major, minor and patch version of the server that as_client is connected to, as in (8, 1, 2)."""
     for error, response in as_client.info_all("build").values():
         if error is None:
             # The response is "build\t8.1.2.6\n".
-            major, minor = response.split("\t")[-1].strip().split(".")[:2]
-            return int(major), int(minor)
+            major, minor, patch = response.split("\t")[-1].strip().split(".")[:3]
+            return int(major), int(minor), int(patch)
 
     raise RuntimeError("no node answered the build info command")
 

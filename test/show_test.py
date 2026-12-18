@@ -6,7 +6,13 @@ as_client = None
 
 # Fields that only newer servers return, and the version that added each. The suite runs against each supported
 # server version. exp is the expression of an expression index, which Database 8.1.0 added.
-NEWER_FIELDS = {"exp": (8, 1)}
+# Fields that a server older than the version given doesn't show: expression indexes came in Database 8.1.0, and
+# the sets' query run-time limits in 8.2.1.
+NEWER_FIELDS = {
+    "exp": (8, 1),
+    "query-max-run-time-ms": (8, 2, 1),
+    "query-warn-run-time-ms": (8, 2, 1),
+}
 
 class ShowPositiveTest(unittest.TestCase):
     @classmethod
@@ -51,6 +57,8 @@ class ShowPositiveTest(unittest.TestCase):
                     "index_populating",
                     "ns",
                     "objects",
+                    "query-max-run-time-ms",
+                    "query-warn-run-time-ms",
                     "set",
                     "sindexes",
                     "stop-writes-count",
