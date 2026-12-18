@@ -432,10 +432,12 @@ print_config_help(int argc, char* argv[])
 	fprintf(stdout, "                      Read this file after default configuration file.\n");
 	fprintf(stdout, " --only-config-file=path\n");
 	fprintf(stdout, "                      Read only this configuration file.\n");
-	fprintf(stdout, "A file named with --config-file, --only-config-file or an include file must\n");
-	fprintf(stdout, "be readable. A file in an include directory that can't be read or parsed is\n");
-	fprintf(stdout, "skipped, and then 'secrets:' passwords are refused: it may have held the\n");
-	fprintf(stdout, "[secret-agent] section.\n");
+	fprintf(stdout, "A file that --config-file, --only-config-file or [include] file names must be\n");
+	fprintf(stdout, "read and parsed, and a directory that [include] directory names must be\n");
+	fprintf(stdout, "opened, or aql stops. That holds wherever the [include] is, in a default\n");
+	fprintf(stdout, "configuration file too. A file or subdirectory in an include directory that\n");
+	fprintf(stdout, "can't be read or parsed is skipped, and then 'secrets:' passwords are\n");
+	fprintf(stdout, "refused: it may have held the [secret-agent] section.\n");
 	fprintf(stdout, "\n\n");
 }
 

@@ -132,6 +132,71 @@ class ConfigFileTest(unittest.TestCase):
         self.assertIn("Error in config file [0:{}]\n".format(config), out)
         self.assertNotIn(CONNECT_FAILED, out)
 
+    def home_with_default_file(self, content: str) -> str:
+        """A HOME whose ~/.aerospike/astools.conf, a default config file, holds content."""
+        home = tempfile.mkdtemp(dir=self.dir)
+        os.mkdir(os.path.join(home, ".aerospike"))
+        write(os.path.join(home, ".aerospike", "astools.conf"), content)
+        return home
+
+    def test_missing_include_file_in_a_default_file_stops(self):
+        """An [include] file must load wherever the [include] is, a default config file too (TOOLS-4794)."""
+        missing = self.path("missing.conf")
+        home = self.home_with_default_file('[include]\nfile = "{}"\n'.format(missing))
+        rc, out = self.run_aql([], home=home)
+
+        self.assertEqual(rc, 255, out)
+        self.assertIn("Error: cannot read config file {}: No such file or directory\n".format(missing), out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read any file")
+    def test_unreadable_include_file_in_a_default_file_stops(self):
+        path = self.path("included.conf")
+        write(path, "[aql]\ntimeout = 5\n", mode=0o000)
+        home = self.home_with_default_file('[include]\nfile = "{}"\n'.format(path))
+        rc, out = self.run_aql([], home=home)
+
+        self.assertEqual(rc, 255, out)
+        self.assertIn("Error: cannot read config file {}: Permission denied\n".format(path), out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read any directory")
+    def test_unreadable_include_directory_stops(self):
+        """The directory an [include] names must be opened, unlike a directory found in it (TOOLS-4794)."""
+        directory = self.include_directory({"a.conf": "[aql]\ntimeout = 5\n"})
+        os.chmod(directory, 0o000)
+        self.addCleanup(os.chmod, directory, 0o755)
+        config = self.config('[include]\ndirectory = "{}"\n'.format(directory))
+        rc, out = self.run_aql(["--only-config-file", config])
+
+        self.assertEqual(rc, 255, out)
+        self.assertIn("Failed to open directory {}: Permission denied\n".format(directory), out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read any file")
+    def test_unreadable_file_in_an_include_directory_is_skipped(self):
+        """aql goes on without it, to connect (TOOLS-4794)."""
+        directory = self.include_directory({})
+        path = os.path.join(directory, "a.conf")
+        write(path, "[aql]\ntimeout = 5\n", mode=0o000)
+        config = self.config('[include]\ndirectory = "{}"\n'.format(directory))
+        rc, out = self.run_aql(["--only-config-file", config])
+
+        self.assertIn("Skipped config file {}: Permission denied\n".format(path), out)
+        self.assertIn(CONNECT_FAILED, out)
+
+    def test_help_says_which_config_files_must_load(self):
+        out = utils.run_aql(["--options"]).stdout.decode()
+
+        self.assertIn(
+            "A file that --config-file, --only-config-file or [include] file names must be\n"
+            "read and parsed, and a directory that [include] directory names must be\n"
+            "opened, or aql stops. That holds wherever the [include] is, in a default\n"
+            "configuration file too. A file or subdirectory in an include directory that\n"
+            "can't be read or parsed is skipped,",
+            out,
+        )
+
     def test_missing_include_directory_stops(self):
         missing = self.path("missing.d")
         config = self.config('[include]\ndirectory = "{}"\n'.format(missing))
