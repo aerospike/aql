@@ -175,6 +175,36 @@ class TypedValueTest(unittest.TestCase):
         self.assertIn(error, out)
         self.assertIsNone(stored("typed", "bad-" + name))
 
+    @parameterized.expand(
+        [
+            ("beyond_int64", "99999999999999999999"),
+            ("below_int64", "-99999999999999999999"),
+            ("hex_beyond_int64", "0xffffffffffffffff"),
+        ]
+    )
+    def test_an_unquoted_integer_outside_an_int64_is_refused(self, name, value):
+        """strtoll() clamped it to INT64_MAX or INT64_MIN, which was stored (TOOLS-4762)."""
+        command = "insert into test.typed (PK, v) values ('unquoted-{}', {})".format(name, value)
+        out = utils.run_aql(SERVER + ["-c", command], timeout=60)
+
+        self.assertIn('Integer "{}" is outside the int64 range!'.format(value), out.stderr.decode())
+        self.assertIsNone(stored("typed", "unquoted-" + name))
+
+    def test_an_unquoted_int64_is_stored(self):
+        aql("insert into test.typed (PK, v) values ('unquoted-max', 9223372036854775807); "
+            "insert into test.typed (PK, v) values ('unquoted-min', -9223372036854775808)")
+
+        self.assertEqual(stored("typed", "unquoted-max"), {"v": 2**63 - 1})
+        self.assertEqual(stored("typed", "unquoted-min"), {"v": -(2**63)})
+
+    def test_a_key_outside_an_int64_finds_no_record(self):
+        """The key was clamped to INT64_MAX, and found that record (TOOLS-4762)."""
+        utils.as_client.put((NS, "typed", 2**63 - 1), {"v": "int64-max"})
+        out = aql("select * from test.typed where pk = 99999999999999999999")
+
+        self.assertIn('Integer "99999999999999999999" is outside the int64 range!', out)
+        self.assertNotIn("int64-max", out)
+
     def test_a_refused_cast_is_one_error_on_stderr(self):
         out = utils.run_aql(SERVER + ["-c", "insert into test.typed (PK, v) values ('bad-cast', INT('abc'))"], timeout=60)
         stdout, stderr = out.stdout.decode(), out.stderr.decode()

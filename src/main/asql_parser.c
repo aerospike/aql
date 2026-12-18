@@ -19,6 +19,7 @@
 // Includes.
 //
 
+#include <errno.h>
 #include <stdlib.h>
 #include <time.h>
 
@@ -651,9 +652,16 @@ parse_value(char* s, asql_value* value)
 	}
 
 	char* endptr = 0;
+	errno = 0;
 	int64_t val = strtoll(s, &endptr, 0);
 
 	if (*endptr == 0) {
+		// A number beyond an int64 is ERANGE, and would be stored, or looked up, as INT64_MAX or INT64_MIN.
+		if (errno == ERANGE) {
+			fprintf(stderr, "Error!  Integer \"%s\" is outside the int64 range!\n", s);
+			return -2;
+		}
+
 		value->type = AS_INTEGER;
 		value->u.i64 = val;
 		return 0;
