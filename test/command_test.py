@@ -466,6 +466,30 @@ class SettingTest(unittest.TestCase):
     def test_verbose_option_logs_the_client(self):
         self.assertIn("Add node", aql("show namespaces", ["-v"]))
 
+    def logs_info(self, commands: str, args=()) -> bool:
+        """Whether aql logged an INFO message: the one for a history file it can't write, since ~/.aql_history is a
+        directory."""
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        os.mkdir(os.path.join(home, ".aql_history"))
+
+        return "History Not logged" in aql(commands, args, env=dict(os.environ, HOME=home))
+
+    @parameterized.expand(
+        [
+            ("without_v", "show namespaces"),
+            ("set_false", "set verbose false; show namespaces"),
+            ("reset", "reset verbose; show namespaces"),
+        ]
+    )
+    def test_verbose_false_logs_as_at_startup(self, _, commands):
+        """aql starts without -v at WARN, and VERBOSE false keeps it there (TOOLS-4765)."""
+        self.assertFalse(self.logs_info(commands))
+
+    @parameterized.expand([("v", ["-v"], "show namespaces"), ("set_true", [], "set verbose true; show namespaces")])
+    def test_verbose_true_logs_info(self, _, args, commands):
+        self.assertTrue(self.logs_info(commands, args))
+
 
 class CommandFileTest(unittest.TestCase):
     @classmethod

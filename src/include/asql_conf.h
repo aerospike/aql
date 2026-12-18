@@ -40,6 +40,7 @@ bool option_set(struct asql_config* c, char* name, char* value);
 bool option_reset(struct asql_config* c, char* name);
 bool option_get(struct asql_config* c, char* name);
 void print_option_help();
+void log_level_set(bool verbose);
 
 bool lua_userpath_fits(const char* path);
 

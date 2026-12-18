@@ -1164,6 +1164,13 @@ set(uint16_t i, char* value)
 	return true;
 }
 
+// The C client's log level for VERBOSE, the same at startup (-v) as after SET or RESET.
+void
+log_level_set(bool verbose)
+{
+	as_log_set_level(verbose ? AS_LOG_LEVEL_DEBUG : AS_LOG_LEVEL_WARN);
+}
+
 // The side effects of a setting's new value, whether SET or RESET gave it.
 static void
 option_apply(asql_config* c, size_t i)
@@ -1171,9 +1178,7 @@ option_apply(asql_config* c, size_t i)
 	const asql_set_option* table = g_asql_set_option_table;
 
 	if (ASQL_SET_OPTION_IS_VAR(table[i], base.verbose)) {
-		as_log_set_level(c->base.verbose
-				? AS_LOG_LEVEL_TRACE
-				: AS_LOG_LEVEL_INFO);
+		log_level_set(c->base.verbose);
 	}
 	else if (ASQL_SET_OPTION_IS_VAR(table[i], base.outputmode)) {
 		if (c->base.outputmode == JSON) {
