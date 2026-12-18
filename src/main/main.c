@@ -411,12 +411,7 @@ asql_init(asql_config* c)
 	// aerospike_init() copied it.
 	wipe(config.password, sizeof(config.password));
 
-	if (c->base.verbose) {
-		as_log_set_level(AS_LOG_LEVEL_DEBUG);
-	}
-	else {
-		as_log_set_level(AS_LOG_LEVEL_WARN);
-	}
+	verbose_set_log_level(c->base.verbose);
 
 	// Set a callback for all c-sdk outputs
 	// to be logged in stderr via a callback.

@@ -111,6 +111,42 @@ class AggregateTest(unittest.TestCase):
         self.assertIn("UDF: Execution Error", out)
 
 
+WARN = ["warn"]
+DEBUG = ["warn", "info", "debug"]
+
+
+class VerboseTest(unittest.TestCase):
+    """VERBOSE sets the C client's log level, which a stream UDF's log lines show: aql runs the stream function too, for
+    the last stage, and the client logs the lines from that run at its own level. -v and no -v set DEBUG and WARN, but
+    SET VERBOSE TRUE set TRACE, and SET VERBOSE FALSE and RESET VERBOSE set INFO (TOOLS-4765)."""
+
+    @classmethod
+    def setUpClass(cls):
+        utils.as_client.put((NS, "levels", "k"), {"a": 1})
+        register("log_levels.lua")
+
+    def levels(self, commands: str, args=()) -> list:
+        """The levels of the probe's lines that aql printed, from a run of the commands and then the probe."""
+        out = aql(commands + "aggregate log_levels.probe() on test.levels", ["-u", LUA] + list(args))
+
+        self.assertIn("| 1 ", out)
+        return [level for level in ["warn", "info", "debug", "trace"] if "probe-" + level in out]
+
+    @parameterized.expand(
+        [
+            ("not_verbose", [], "", WARN),
+            ("verbose_option", ["-v"], "", DEBUG),
+            ("set_true", [], "set verbose true; ", DEBUG),
+            ("set_false", [], "set verbose false; ", WARN),
+            ("set_false_after_the_option", ["-v"], "set verbose false; ", WARN),
+            ("reset", [], "set verbose true; reset verbose; ", WARN),
+            ("reset_after_the_option", ["-v"], "reset verbose; ", WARN),
+        ]
+    )
+    def test_log_level(self, _, args, commands, expected):
+        self.assertEqual(self.levels(commands, args), expected)
+
+
 class BackgroundExecuteTest(unittest.TestCase):
     """EXECUTE without a primary key starts a job on the server, which applies the UDF to each record it reaches."""
 

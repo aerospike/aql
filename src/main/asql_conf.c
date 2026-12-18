@@ -1034,6 +1034,13 @@ lua_userpath_fits(const char* path)
 	return strlen(path) <= AS_CONFIG_PATH_MAX_LEN;
 }
 
+// The C client's log level for VERBOSE, the same from -v or its absence as from SET and RESET.
+void
+verbose_set_log_level(bool verbose)
+{
+	as_log_set_level(verbose ? AS_LOG_LEVEL_DEBUG : AS_LOG_LEVEL_WARN);
+}
+
 bool
 option_get(asql_config* c, char* name)
 {
@@ -1171,9 +1178,7 @@ option_apply(asql_config* c, size_t i)
 	const asql_set_option* table = g_asql_set_option_table;
 
 	if (ASQL_SET_OPTION_IS_VAR(table[i], base.verbose)) {
-		as_log_set_level(c->base.verbose
-				? AS_LOG_LEVEL_TRACE
-				: AS_LOG_LEVEL_INFO);
+		verbose_set_log_level(c->base.verbose);
 	}
 	else if (ASQL_SET_OPTION_IS_VAR(table[i], base.outputmode)) {
 		if (c->base.outputmode == JSON) {
