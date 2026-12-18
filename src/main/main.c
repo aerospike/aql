@@ -111,6 +111,7 @@ static char* password_prompt(const char* opt, const char* prompt, size_t max_len
 static void password_trim(char* pw);
 static bool read_password(const asql_sa_config* sa, const char* opt, char** ptr, size_t max_len, bool first_line);
 static void add_tls_host(asql_config* c, as_config* config);
+static bool int_not_negative(void* in);
 
 //=========================================================
 // Inline and Macros.
@@ -118,6 +119,7 @@ static void add_tls_host(asql_config* c, as_config* config);
 
 #define ASQL_SET_OPTION_BOOL(var, name, help, val) {ASQL_SET_OPTION_TYPE_BOOL, offsetof(struct asql_config, var), name, help, .default_value=val}
 #define ASQL_SET_OPTION_INT(var, name, help, val) {ASQL_SET_OPTION_TYPE_INT, offsetof(struct asql_config, var), name, help, .default_value=val}
+#define ASQL_SET_OPTION_INT_CHECKED(var, name, help, val, fn) {ASQL_SET_OPTION_TYPE_INT, offsetof(struct asql_config, var), name, help, .default_value=val, .validate=fn}
 #define ASQL_SET_OPTION_ENUM(var, name, map, val) {ASQL_SET_OPTION_TYPE_ENUM, offsetof(struct asql_config, var), name, .enum_map=map, .default_value=val}
 #define ASQL_SET_OPTION_STRING(var, name, help, val, fn) {ASQL_SET_OPTION_TYPE_STRING, offsetof(struct asql_config, var), name, help, .default_string=strdup(val), .validate=fn}
 
@@ -145,6 +147,9 @@ main(int argc, char** argv)
 		// C client thread pool size (negative value means use the default.)
 		ASQL_SET_OPTION_ENUM(base.outputmode, "OUTPUT", output_t_map, TABLE),
 		ASQL_SET_OPTION_BOOL(base.outputtypes, "OUTPUT_TYPES",	NULL, true),
+		// Table and raw output cut a blob short at a terminal, and show it whole to a script or pipe.
+		ASQL_SET_OPTION_INT_CHECKED(base.blob_limit, "BLOB_LIMIT", "bytes of a blob to show, 0 shows them all; 32 at a terminal, otherwise 0",
+				isatty(STDOUT_FILENO) ? 32 : 0, int_not_negative),
 		ASQL_SET_OPTION_INT(base.timeout_ms, "TIMEOUT", "time in ms", 1000),
 		ASQL_SET_OPTION_INT(base.socket_timeout_ms, "SOCKET_TIMEOUT", "time in ms", -1),
 		ASQL_SET_OPTION_STRING(base.lua_userpath, "LUA_USERPATH", "<path>", "/opt/aerospike/usr/udf/lua", NULL),
@@ -1093,4 +1098,11 @@ add_tls_host(asql_config* c, as_config* config) {
 		config_p->tls_name[tls_name_length] = 0;
 		}
 	}
+}
+
+// Refuses a negative value for an int setting, such as BLOB_LIMIT.
+static bool
+int_not_negative(void* in)
+{
+	return *(int*)in >= 0;
 }

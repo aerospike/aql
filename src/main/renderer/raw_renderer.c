@@ -324,7 +324,8 @@ each_bin(const char* name, const as_val* val, void* udata)
 {
 
 	char* str = asql_val_str(val);
-	fprintf(stdout, "%s: %s\n", name, str);
+	// A value with no text prints as nothing, not as printf's "(null)".
+	fprintf(stdout, "%s: %s\n", name, str ? str : "");
 	free(str);
 	return true;
 }

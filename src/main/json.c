@@ -26,6 +26,7 @@
 
 #include <jansson.h>
 #include <json.h>
+#include <asql_value.h>
 
 #include "renderer.h"
 
@@ -417,6 +418,11 @@ key_name(const as_val* key)
 		return strdup(str ? str : "");
 	}
 
+	// Every byte, as BLOB(0001ABFF), so a blob key can't be named as a string key is.
+	if (as_val_type(key) == AS_BYTES) {
+		return asql_bytes_str((const as_bytes*)key, 0, true);
+	}
+
 	return as_val_tostring(key);
 }
 
@@ -502,6 +508,35 @@ each_map_entry_as_pair(const as_val* key, const as_val* val, void* udata)
 	return true;
 }
 
+// A blob as JSON: {"$blob": "<base64>"}, with a "type" for one a language serialized, or for a vector until
+// aql shows a vector's values. A HyperLogLog is {"$hll": "<base64>"}. Every byte, whatever BLOB_LIMIT is.
+static json_t*
+bytes_to_json_t(const as_bytes* bytes)
+{
+	uint32_t size = as_bytes_size((as_bytes*)bytes);
+	uint32_t len = cf_b64_encoded_len(size);
+	char* b64 = malloc(len + 1);
+
+	if (b64 == NULL) {
+		return NULL;
+	}
+
+	cf_b64_encode(as_bytes_get((as_bytes*)bytes), size, b64);
+	b64[len] = 0;
+
+	json_t* obj = json_object();
+	json_object_set_new(obj, bytes->type == AS_BYTES_HLL ? "$hll" : "$blob", json_string(b64));
+	free(b64);
+
+	const char* type = bytes->type == AS_BYTES_VECTOR ? "vector" : asql_bytes_language(bytes->type);
+
+	if (type) {
+		json_object_set_new(obj, "type", json_string(type));
+	}
+
+	return obj;
+}
+
 static bool
 each_list_entry_as_val(as_val* val, void* udata)
 {
@@ -557,10 +592,12 @@ val_to_json_t(const as_val* val)
 				json_obj_add_as_record(obj_value, (as_record*)val, false, false);
 			}
 				break;
+			case AS_BYTES:
+				obj_value = bytes_to_json_t((const as_bytes*)val);
+				break;
 			case AS_PAIR:
 				// as pairs get printed as ($1, $2) so they don't map to json
 				// we could choose to map them as arrays or objects later
-			case AS_BYTES:
 			default: {
 				char* str = as_val_tostring(val);
 				obj_value = json_string(str);

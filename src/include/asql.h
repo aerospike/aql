@@ -110,6 +110,8 @@ typedef struct asql_base_config {
 	bool echo;
 	output_t outputmode;
 	bool outputtypes;
+	// Bytes of a blob that table and raw output show; 0 shows them all. JSON output shows every byte.
+	int blob_limit;
 	int timeout_ms;
 	int socket_timeout_ms;
 	char* lua_userpath;

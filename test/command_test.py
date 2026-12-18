@@ -2,6 +2,7 @@
 geospatial and collection index queries, GET, SET and RESET, command files, the output modes, the interactive prompt
 and the config file options that need a server to show. CI runs this suite against each supported server version."""
 
+import base64
 import json
 import os
 import pty
@@ -13,6 +14,7 @@ import time
 import unittest
 
 import aerospike
+from aerospike_helpers.operations import hll_operations
 from parameterized import parameterized
 
 import utils
@@ -52,6 +54,52 @@ def stored(set_: str, key) -> dict | None:
 def records(set_: str) -> dict:
     """Each record of the set, by its stored key; a record stored without its key is under None."""
     return {key[2]: bins for key, _, bins in utils.as_client.query(NS, set_).results()}
+
+
+def at_terminal(test: unittest.TestCase, lines: list[bytes]) -> tuple[int, str, str]:
+    """Runs aql at a pseudo-terminal, types each line at its prompt and then exit, and returns its exit code,
+    everything it printed and the HOME it ran with."""
+    home = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, home)
+
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [utils.aql_path()] + SERVER,
+        stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+        env=dict(os.environ, HOME=home, TERM="dumb"),
+    )
+    os.close(slave)
+    test.addCleanup(os.close, master)
+
+    output = b""
+
+    def read_until(text: bytes, count: int):
+        """Reads until the text has appeared count times, or to the end of the output."""
+        nonlocal output
+        deadline = time.time() + 30
+
+        while output.count(text) < count and time.time() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    return
+
+                if not chunk:
+                    return
+
+                output += chunk
+
+    for i, line in enumerate(lines + [b"exit"]):
+        read_until(b"aql> ", i + 1)
+        os.write(master, line + b"\r")
+
+    # aql may not exit while its output waits to be read.
+    read_until(b"\0", 1)
+    rc = proc.wait(timeout=30)
+    return rc, output.decode(errors="replace"), home
 
 
 def node_name() -> str:
@@ -268,6 +316,8 @@ class SettingTest(unittest.TestCase):
             ("durable_delete", "false"),
             ("scan_records_per_second", "0"),
             ("no_bins", "false"),
+            # Output that isn't to a terminal shows every byte of a blob.
+            ("blob_limit", "0"),
         ]
     )
     def test_set_get_and_reset(self, name, default):
@@ -494,53 +544,179 @@ class OutputModeTest(unittest.TestCase):
         self.assertIn("ERROR: 404: COMMAND NOT FOUND : nosuch", aql("help nosuch"))
 
 
+# A blob's bytes, as the client writes them, and as table and raw output show them.
+BLOB = bytes.fromhex("0001ABFF")
+BIG = bytes(range(40))
+BIG_HEX = BIG.hex().upper()
+
+# The bytes types a Lua UDF gives a blob, and the language table and raw output name for each.
+LANGUAGES = [(7, "java"), (8, "csharp"), (9, "python"), (10, "ruby"), (11, "php"), (12, "erlang")]
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+class BlobTest(unittest.TestCase):
+    """Blobs in table, raw and JSON output (TOOLS-4763). Table and raw output show uppercase hex, as
+    BLOB(0001ABFF), with the size first when BLOB_LIMIT cuts a blob short. JSON output shows every byte, as
+    {"$blob": "<base64>"}."""
+
+    @classmethod
+    def setUpClass(cls):
+        utils.as_client.put(
+            (NS, "blobs", "r"),
+            {
+                "b": BLOB,
+                "empty": bytearray(),
+                "big": BIG,
+                "l": [bytes.fromhex("CAFE"), 1, b""],
+                "m": {bytes.fromhex("07"): "seven", "k": bytes.fromhex("BEEF")},
+            },
+        )
+        utils.as_client.put((NS, "blobkey", bytearray(b"\x01\x02")), {"a": 1}, policy={"key": aerospike.POLICY_KEY_SEND})
+        utils.as_client.operate((NS, "blobs", "hll"), [hll_operations.hll_add("visitors", ["a", "b", "c"], 10)])
+
+        # A client writes a blob with a language's type only by serializing; a UDF can set the type.
+        aql("register module '{}'".format(utils.absolute_path("lua", "blobs.lua")))
+        utils.as_client.put((NS, "blobs", "typed"), {"n": 1})
+
+        for type_, _ in LANGUAGES + [(4, None)]:
+            aql("execute blobs.typed('t{}', 'ACED0005', {}) on test.blobs where pk = 'typed'".format(type_, type_))
+
+    def raw(self, commands: str, args=()) -> str:
+        return aql(commands, ["-o", "raw"] + list(args))
+
+    def test_table(self):
+        out = aql("select b, empty from test.blobs where pk = 'r'")
+
+        self.assertIn("| BLOB(0001ABFF) |", out)
+        self.assertIn("| BLOB()", out)
+
+    def test_raw(self):
+        out = self.raw("select b, empty from test.blobs where pk = 'r'")
+
+        self.assertIn("b: BLOB(0001ABFF)\n", out)
+        # An empty blob was printf's "(null)".
+        self.assertIn("empty: BLOB()\n", out)
+
+    def test_without_types(self):
+        out = self.raw("set output_types false; select b, empty, l from test.blobs where pk = 'r'")
+
+        self.assertIn("b: 0001ABFF\n", out)
+        self.assertIn("empty: \n", out)
+        self.assertIn("l: [CAFE, 1, ]\n", out)
+
+    def test_in_a_list_and_a_map(self):
+        """The C client printed nested blobs as unquoted spaced hex, and an empty one as <NULL> in a list. In a
+        map, it stopped at an empty blob."""
+        out = self.raw("select l, m from test.blobs where pk = 'r'")
+
+        self.assertIn("l: LIST('[BLOB(CAFE), 1, BLOB()]')\n", out)
+        self.assertIn('"k":BLOB(BEEF)', out)
+        self.assertIn('BLOB(07):"seven"', out)
+
+    def test_cut_short(self):
+        out = self.raw("set blob_limit 4; select b, big, l from test.blobs where pk = 'r'")
+
+        self.assertIn("big: BLOB(40 B: 00010203...)\n", out)
+        # A blob no longer than the limit shows whole.
+        self.assertIn("b: BLOB(0001ABFF)\n", out)
+
+    def test_cut_short_in_a_list(self):
+        out = self.raw("set blob_limit 1; select l from test.blobs where pk = 'r'")
+        self.assertIn("l: LIST('[BLOB(2 B: CA...), 1, BLOB()]')\n", out)
+
+    def test_cut_short_without_types(self):
+        out = self.raw("set blob_limit 4; set output_types false; select big from test.blobs where pk = 'r'")
+        self.assertIn("big: 40 B: 00010203...\n", out)
+
+    def test_whole_by_default_when_output_is_not_a_terminal(self):
+        out = self.raw("get blob_limit; select big from test.blobs where pk = 'r'")
+
+        self.assertIn("BLOB_LIMIT = 0\n", out)
+        self.assertIn("big: BLOB({})\n".format(BIG_HEX), out)
+
+    def test_cut_short_by_default_at_a_terminal(self):
+        rc, text, _ = at_terminal(self, [b"get blob_limit", b"set output raw", b"select big from test.blobs where pk = 'r'"])
+
+        self.assertEqual(rc, 0, text)
+        self.assertIn("BLOB_LIMIT = 32", text)
+        self.assertIn("big: BLOB(40 B: {}...)".format(BIG_HEX[:64]), text)
+
+    def test_blob_limit_option(self):
+        out = self.raw("get blob_limit; select big from test.blobs where pk = 'r'", ["--blob-limit", "4"])
+
+        self.assertIn("BLOB_LIMIT = 4\n", out)
+        self.assertIn("big: BLOB(40 B: 00010203...)\n", out)
+
+    @parameterized.expand([("negative", "-1"), ("not_a_number", "4x"), ("empty", "")])
+    def test_blob_limit_option_refuses(self, _, value):
+        out = utils.run_aql(SERVER + ["--blob-limit=" + value, "-c", "get blob_limit"], timeout=60)
+
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn('--blob-limit: invalid value "{}", expected a whole number of bytes, 0 or more'.format(value),
+                      out.stderr.decode())
+
+    def test_blob_limit_setting_refuses_a_negative_value(self):
+        out = aql("set blob_limit 4; set blob_limit -1; get blob_limit")
+
+        self.assertIn("Unsupported command format", out)
+        self.assertEqual(out.count("BLOB_LIMIT = 4\n"), 2, out)
+
+    def test_hll(self):
+        """A HyperLogLog's bytes mean nothing in hex, so table and raw output show its size."""
+        size = len(utils.as_client.get((NS, "blobs", "hll"))[2]["visitors"])
+
+        self.assertIn("visitors: HLL({} B)\n".format(size), self.raw("select * from test.blobs where pk = 'hll'"))
+
+    @parameterized.expand(LANGUAGES)
+    def test_language(self, type_, language):
+        out = self.raw("set blob_limit 2; select * from test.blobs where pk = 'typed'")
+
+        self.assertIn("t{}: BLOB({}, 4 B: ACED...)\n".format(type_, language), out)
+        self.assertIn("t4: BLOB(4 B: ACED...)\n", out)
+
+    def test_primary_key(self):
+        self.assertIn("BLOB(0102)", aql("select * from test.blobkey"))
+
+    def json_record(self, pk: str, args=()) -> dict:
+        return rows("select * from test.blobs where pk = '{}'".format(pk), args)[0]
+
+    def test_json(self):
+        """A blob was the string "00 01 AB FF", which a string with that text printed as too."""
+        row = self.json_record("r")
+
+        self.assertEqual(row["b"], {"$blob": b64(BLOB)})
+        # An empty blob was left out.
+        self.assertEqual(row["empty"], {"$blob": ""})
+        self.assertEqual(row["l"], [{"$blob": b64(bytes.fromhex("CAFE"))}, 1, {"$blob": ""}])
+        self.assertEqual(row["m"], {"BLOB(07)": "seven", "k": {"$blob": b64(bytes.fromhex("BEEF"))}})
+
+    def test_json_shows_every_byte(self):
+        self.assertEqual(self.json_record("r", ["--blob-limit", "4"])["big"], {"$blob": b64(BIG)})
+
+    def test_json_hll(self):
+        hll = bytes(utils.as_client.get((NS, "blobs", "hll"))[2]["visitors"])
+        self.assertEqual(self.json_record("hll")["visitors"], {"$hll": b64(hll)})
+
+    def test_json_language(self):
+        row = self.json_record("typed")
+
+        for type_, language in LANGUAGES:
+            self.assertEqual(row["t{}".format(type_)], {"$blob": b64(bytes.fromhex("ACED0005")), "type": language})
+
+        self.assertEqual(row["t4"], {"$blob": b64(bytes.fromhex("ACED0005"))})
+
+    def test_json_primary_key(self):
+        self.assertEqual(rows("select * from test.blobkey")[0]["PK"], {"$blob": b64(b"\x01\x02")})
+
+
 class InteractiveTest(unittest.TestCase):
     """aql at a terminal, with its readline prompt and history."""
 
     def test_prompt(self):
-        home = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, home)
-
-        master, slave = pty.openpty()
-        proc = subprocess.Popen(
-            [utils.aql_path()] + SERVER,
-            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
-            env=dict(os.environ, HOME=home, TERM="dumb"),
-        )
-        os.close(slave)
-        self.addCleanup(os.close, master)
-
-        output = b""
-
-        def read_until(text: bytes, count: int):
-            """Reads until the text has appeared count times, or to the end of the output."""
-            nonlocal output
-            deadline = time.time() + 30
-
-            while output.count(text) < count and time.time() < deadline:
-                ready, _, _ = select.select([master], [], [], 0.2)
-
-                if ready:
-                    try:
-                        chunk = os.read(master, 65536)
-                    except OSError:
-                        return
-
-                    if not chunk:
-                        return
-
-                    output += chunk
-
-        read_until(b"aql> ", 1)
-        os.write(master, b"show namespaces\r")
-        read_until(b"aql> ", 2)
-        os.write(master, b"get output\r")
-        read_until(b"aql> ", 3)
-        os.write(master, b"exit\r")
-        # aql may not exit while its output waits to be read.
-        read_until(b"\0", 1)
-        rc = proc.wait(timeout=30)
-        text = output.decode(errors="replace")
+        rc, text, home = at_terminal(self, [b"show namespaces", b"get output"])
 
         self.assertEqual(rc, 0, text)
         self.assertIn('"test"', text)
@@ -570,7 +746,7 @@ class ConfigFileOptionTest(unittest.TestCase):
 
         out = utils.run_aql(
             ["--only-config-file", path] + list(args)
-            + ["-c", "get timeout; get socket_timeout; get output; get output_types; get lua_userpath"],
+            + ["-c", "get timeout; get socket_timeout; get output; get output_types; get lua_userpath; get blob_limit"],
             timeout=60, env=dict(os.environ, HOME=self.dir),
         )
         return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
@@ -579,11 +755,11 @@ class ConfigFileOptionTest(unittest.TestCase):
         out = self.run_with(
             '[cluster]\nhost = "{}"\nport = {}\n'
             '[aql]\ntimeout = 2500\nsocket-timeout = 3000\nthreadpoolsize = 4\noutputmode = "raw"\n'
-            'outputtypes = false\nudfuser = "/tmp/udfs"\n'.format(utils.SERVER_IP, utils.PORT)
+            'outputtypes = false\nudfuser = "/tmp/udfs"\nblob-limit = 7\n'.format(utils.SERVER_IP, utils.PORT)
         )
 
         for line in ["TIMEOUT = 2500", "SOCKET_TIMEOUT = 3000", "OUTPUT = RAW", "OUTPUT_TYPES = false",
-                     "LUA_USERPATH = /tmp/udfs"]:
+                     "LUA_USERPATH = /tmp/udfs", "BLOB_LIMIT = 7"]:
             self.assertIn(line + "\n", out)
 
     def test_instance_sections(self):

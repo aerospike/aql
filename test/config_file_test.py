@@ -294,6 +294,8 @@ class ConfigFileTest(unittest.TestCase):
             ("cluster_port", '[cluster]\nport = "abc"\n', "Invalid parameter value for `port` in `cluster` section."),
             ("aql_timeout", '[aql]\ntimeout = "slow"\n', "Invalid parameter value for `timeout` in `aql` section"),
             ("aql_outputtypes", "[aql]\noutputtypes = 1\n", "Invalid parameter value for `outputtypes` in `aql` section"),
+            ("aql_blob_limit_negative", "[aql]\nblob-limit = -1\n", "Invalid parameter value for `blob-limit` in `aql` section"),
+            ("aql_blob_limit_string", '[aql]\nblob-limit = "32"\n', "Invalid parameter value for `blob-limit` in `aql` section"),
             # TOOLS-4761: a number beyond its option's range once wrapped around.
             ("cluster_port_beyond_an_int", "[cluster]\nport = 4294967297\n",
              "Invalid parameter value for `port` in `cluster` section."),
