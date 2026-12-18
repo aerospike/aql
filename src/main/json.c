@@ -22,6 +22,7 @@
 #include <citrusleaf/cf_b64.h>
 #include <citrusleaf/cf_digest.h>
 
+#include <aerospike/as_geojson.h>
 #include <aerospike/as_msgpack.h>
 
 #include <jansson.h>
@@ -566,6 +567,23 @@ bytes_to_json_t(const as_bytes* bytes)
 	return obj;
 }
 
+// A GeoJSON value as JSON: {"$geojson": <the GeoJSON object>}, so it reads apart from a map, as blobs, HyperLogLogs
+// and vectors do. Text that doesn't parse as JSON is kept as a string: {"$geojson": "<the text>"}.
+static json_t*
+geojson_to_json_t(const as_geojson* geo)
+{
+	const char* text = as_geojson_get((as_geojson*)geo);
+	json_t* value = text ? json_loads(text, JSON_DECODE_ANY, NULL) : NULL;
+
+	if (value == NULL) {
+		value = json_string(text ? text : "");
+	}
+
+	json_t* obj = json_object();
+	json_object_set_new(obj, "$geojson", value);
+	return obj;
+}
+
 static bool
 each_list_entry_as_val(as_val* val, void* udata)
 {
@@ -623,6 +641,9 @@ val_to_json_t(const as_val* val)
 				break;
 			case AS_BYTES:
 				obj_value = bytes_to_json_t((const as_bytes*)val);
+				break;
+			case AS_GEOJSON:
+				obj_value = geojson_to_json_t((const as_geojson*)val);
 				break;
 			case AS_PAIR:
 				// as pairs get printed as ($1, $2) so they don't map to json

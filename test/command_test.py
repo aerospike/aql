@@ -327,6 +327,27 @@ class IndexQueryTest(unittest.TestCase):
         point = '{"type": "Point", "coordinates": [20.0, 20.0]}'
         self.assertEqual(self.keys("where area contains CAST('{}' AS GEOJSON)".format(point)), [])
 
+    def test_json_geojson(self):
+        """JSON shows a GeoJSON bin as {"$geojson": <object>}; it was the GeoJSON's text, in quotes, as a string
+        (TOOLS-4771)."""
+        row = rows("select * from test.geo where pk = 'p1'")[0]
+
+        self.assertEqual(row["loc"], {"$geojson": {"type": "Point", "coordinates": [1.0, 1.0]}})
+
+    def test_json_geojson_in_a_list_and_a_map(self):
+        point = {"type": "Point", "coordinates": [2.0, 3.0]}
+        utils.as_client.put((NS, "geojson", "nested"),
+                            {"gl": [aerospike.GeoJSON(point)], "gm": {"at": aerospike.GeoJSON(point)}})
+        row = rows("select * from test.geojson where pk = 'nested'")[0]
+
+        self.assertEqual(row["gl"], [{"$geojson": point}])
+        self.assertEqual(row["gm"], {"at": {"$geojson": point}})
+
+    def test_table_geojson(self):
+        out = aql("select loc from test.geo where pk = 'p1'")
+
+        self.assertIn("""GeoJSON('{"type": "Point", "coordinates": [1.0, 1.0]}')""", out)
+
     def test_within_needs_geojson(self):
         self.assertIn("Syntax error", aql("select * from test.geo where loc within 'notgeo'"))
 
