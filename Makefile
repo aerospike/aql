@@ -276,7 +276,7 @@ cleanmodules:
 
 E2E_TEST_CMD = pytest --disable-warnings --ignore=test/fips_test.py test/
 FIPS_TEST_CMD = pytest --disable-warnings test/fips_test.py
-# The suites that start a Community Edition server (utils.run_containers). CI runs them against each
+# The suites that start an Enterprise Edition server (utils.run_containers). CI runs them against each
 # supported server version, set by AEROSPIKE_VERSION, as in: AEROSPIKE_VERSION=8.1 make test-server
 SERVER_TESTS = $(sort $(shell grep -l 'utils\.run_containers' test/*_test.py))
 SERVER_TEST_CMD = pytest --disable-warnings $(SERVER_TESTS)

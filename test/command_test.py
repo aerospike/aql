@@ -51,6 +51,15 @@ def stored(set_: str, key) -> dict | None:
         return None
 
 
+def tombstones() -> int:
+    """The namespace's tombstones, which only a durable delete leaves in an AP namespace."""
+    for error, response in utils.as_client.info_all("namespace/" + NS).values():
+        if error is None:
+            stats = dict(pair.split("=", 1) for pair in response.strip().split(";") if "=" in pair)
+            return int(stats["tombstones"])
+    raise RuntimeError("no node answered namespace/" + NS)
+
+
 def records(set_: str) -> dict:
     """Each record of the set, by its stored key; a record stored without its key is under None."""
     return {key[2]: bins for key, _, bins in utils.as_client.query(NS, set_).results()}
@@ -435,12 +444,19 @@ class SettingTest(unittest.TestCase):
         self.assertEqual(records("sent"), {"with-key": {"a": 1}, None: {"a": 2}})
 
     def test_durable_delete_reaches_the_server(self):
-        """Community Edition refuses a durable delete, which shows aql asked for one."""
+        """A durable delete leaves a tombstone and a plain one doesn't, which shows aql asked for one."""
+        utils.as_client.put((NS, "settings", "plain"), {"a": 1})
         utils.as_client.put((NS, "settings", "durable"), {"a": 1})
-        out = aql("set durable_delete true; delete from test.settings where pk = 'durable'")
+        before = tombstones()
 
-        self.assertIn("AEROSPIKE_ERR_ENTERPRISE_ONLY", out)
-        self.assertEqual(stored("settings", "durable"), {"a": 1})
+        out = aql("delete from test.settings where pk = 'plain'")
+        self.assertIn("OK, 1 record affected.", out)
+        self.assertEqual(tombstones(), before)
+
+        out = aql("set durable_delete true; delete from test.settings where pk = 'durable'")
+        self.assertIn("OK, 1 record affected.", out)
+        self.assertIsNone(stored("settings", "durable"))
+        self.assertEqual(tombstones(), before + 1)
 
     def test_record_print_metadata(self):
         utils.as_client.put((NS, "settings", "meta"), {"a": 1})

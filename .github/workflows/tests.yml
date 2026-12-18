@@ -14,11 +14,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Every suite. The Community Edition server is the newest release; the Enterprise Edition
-          # suites (Secret Agent, TLS) pin their own image.
+          # Every suite. The server is the newest Enterprise Edition release, with the single-node
+          # evaluation feature key its image carries; the Secret Agent and TLS suites pin their own image.
           - server: latest
             target: test
-          # Only the suites that start a Community Edition server, on each supported Database version.
+          # Only the suites that start a server with utils.run_containers, on each supported Database version.
           # Drop a version when it reaches end of life:
           # https://aerospike.com/docs/database/reference/platform-support/
           # 7.2 reached end of life on October 6, 2026, but is informally supported until April 2027.
@@ -71,6 +71,7 @@ jobs:
         env:
           AEROSPIKE_VERSION: ${{ matrix.server }}
           MAKE_TARGET: ${{ matrix.target }}
-          # Only the Enterprise Edition suites, which run in make test, use the feature key.
+          # Only the secured-server suites, which run in make test, use this feature key; the others use
+          # the evaluation key in the Enterprise Edition image.
           FEATKEY: ${{ matrix.target == 'test' && secrets.FEAT_KEY_B64 || '' }}
         run: make "$MAKE_TARGET"
