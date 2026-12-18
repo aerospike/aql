@@ -129,6 +129,7 @@ static struct option options[] =
 	{"threadpoolsize", required_argument, 0, 'z'},
 	{"outputmode", required_argument, 0, 'o'},
 	{"outputtypes", no_argument, 0, 'n'},
+	{"blob-limit", required_argument, 0, 1020},
 	{"timeout", required_argument, 0, 'T'},
 	{"socket-timeout", required_argument, 0, 1013},
 	{"udfuser", required_argument, 0, 'u'},
@@ -334,11 +335,18 @@ print_config_file_option()
 	fprintf(stdout, "                      Set the output mode. (json | table | raw | mute)\n");
 	fprintf(stdout, "                      In json, a map key that isn't a string is named by its\n"
                     "                      text, as the raw mode prints it: \"7\" for the integer 7,\n"
-                    "                      and bytes in hex. A map with two keys of the same text,\n"
-                    "                      such as 7 and \"7\", is an array of [key, value] pairs.\n");
+                    "                      and BLOB(0001ABFF) for bytes. A map with two keys of the\n"
+                    "                      same text, such as 7 and \"7\", is an array of [key, value]\n"
+                    "                      pairs. A blob value is {\"$blob\": \"<base64>\"}, with a\n"
+                    "                      \"type\" for one a language serialized, such as \"java\", and\n"
+                    "                      a HyperLogLog is {\"$hll\": \"<base64>\"}.\n");
 	fprintf(stdout, "                      Default: table\n");
 	fprintf(stdout, " -n, --outputtypes    Disable outputting types for values (e.g., GeoJSON, JSON)\n");
 	fprintf(stdout, "                      to distinguish them from generic strings\n");
+	fprintf(stdout, " --blob-limit=bytes   Show at most this many bytes of a blob in table and raw\n"
+                    "                      output, as BLOB(<size> B: <hex>...). 0 shows every byte.\n"
+                    "                      JSON output always shows every byte.\n"
+                    "                      Default: 32 at a terminal, otherwise 0\n");
 	fprintf(stdout, " -T, --timeout=ms     Set the timeout (ms) for commands. Default: 1000\n");
 	fprintf(stdout, " --socket-timeout=ms  Set the socket idle timeout (ms) for commands.\n");
 	fprintf(stdout, "                      Default: same as C client\n");
@@ -677,6 +685,12 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 
 			case 1013:
 				if (! option_int("--socket-timeout", optarg, INT_MIN, INT_MAX, &base->socket_timeout_ms)) {
+					return false;
+				}
+				break;
+
+			case 1020:
+				if (! option_int("--blob-limit", optarg, 0, INT_MAX, &base->blob_limit)) {
 					return false;
 				}
 				break;
@@ -1103,10 +1117,19 @@ set(uint16_t i, char* value)
 			break;
 		}
 		case ASQL_SET_OPTION_TYPE_INT: {
-			// The whole value must be a decimal int, or the setting keeps its value.
-			if (! parse_int(value, INT_MIN, INT_MAX, (int*)ptr)) {
+			// The whole value must be a decimal int that the setting's check, if any, takes, or the setting
+			// keeps its value.
+			int ival;
+
+			if (! parse_int(value, INT_MIN, INT_MAX, &ival)) {
 				return false;
 			}
+
+			if (table[i].validate && ! table[i].validate(&ival)) {
+				return false;
+			}
+
+			*((int*)ptr) = ival;
 			break;
 		}
 		case ASQL_SET_OPTION_TYPE_ENUM: {
@@ -1283,6 +1306,9 @@ config_aql(toml_table_t* conftab, asql_config* c, const char* instance, char err
 
 		} else if (! strcasecmp("outputtypes", name)) {
 			status = config_bool(curtab, name, &c->base.outputtypes);
+
+		} else if (! strcasecmp("blob-limit", name)) {
+			status = config_int(curtab, name, &c->base.blob_limit, 0, INT_MAX);
 
 		} else if (! strcasecmp("timeout", name)) {
 			status = config_int(curtab, name, &c->base.timeout_ms, INT_MIN, INT_MAX);

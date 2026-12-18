@@ -22,6 +22,7 @@
 //
 
 #include <aerospike/as_arraylist.h>
+#include <aerospike/as_bytes.h>
 #include <aerospike/as_vector.h>
 #include <aerospike/as_error.h>
 
@@ -69,4 +70,6 @@ int asql_set_args(as_error* err, as_vector *udfargs, as_arraylist* arglist);
 int asql_parse_value_as(char* s, asql_value* value, asql_value_type_t vtype);
 void asql_free_value(void*);
 char* asql_val_str(const as_val* val);
+char* asql_bytes_str(const as_bytes* bytes, uint32_t limit, bool types);
+const char* asql_bytes_language(as_bytes_type type);
 asql_value_type_t asql_value_type_from_type_name(char* str);

@@ -224,69 +224,268 @@ asql_value_type_from_type_name(char* str)
 	return vtype;
 }
 
+//==========================================================
+// The text of a value in table and raw output.
+//
+
+typedef struct text_buf_s {
+	char* buf;
+	size_t len;
+	size_t cap;
+} text_buf;
+
+static void
+text_add(text_buf* t, const char* s, size_t n)
+{
+	if (t->len + n + 1 > t->cap) {
+		size_t cap = t->cap ? t->cap : 64;
+
+		while (t->len + n + 1 > cap) {
+			cap *= 2;
+		}
+
+		t->buf = realloc(t->buf, cap);
+		t->cap = cap;
+	}
+
+	memcpy(t->buf + t->len, s, n);
+	t->len += n;
+	t->buf[t->len] = 0;
+}
+
+static void
+text_add_str(text_buf* t, const char* s)
+{
+	text_add(t, s, strlen(s));
+}
+
+// The language that serialized a blob, or NULL for a generic blob.
+const char*
+asql_bytes_language(as_bytes_type type)
+{
+	switch (type) {
+		case AS_BYTES_JAVA:
+			return "java";
+		case AS_BYTES_CSHARP:
+			return "csharp";
+		case AS_BYTES_PYTHON:
+			return "python";
+		case AS_BYTES_RUBY:
+			return "ruby";
+		case AS_BYTES_PHP:
+			return "php";
+		case AS_BYTES_ERLANG:
+			return "erlang";
+		default:
+			return NULL;
+	}
+}
+
+// A blob as table and raw output show it: BLOB(0001ABFF), cut to limit bytes (0 for all) as
+// BLOB(779 B: 000A...), and with its language if one serialized it, as BLOB(java, ACED0005). Without types,
+// only the hex, after the size when cut. A HyperLogLog or a vector shows only its size, as HLL(779 B).
+static void
+text_add_bytes(text_buf* t, const as_bytes* bytes, uint32_t limit, bool types)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	uint32_t size = as_bytes_size((as_bytes*)bytes);
+	char num[64];
+
+	if (bytes->type == AS_BYTES_HLL || bytes->type == AS_BYTES_VECTOR) {
+		snprintf(num, sizeof(num), "%s(%u B)", bytes->type == AS_BYTES_HLL ? "HLL" : "VECTOR", size);
+		text_add_str(t, num);
+		return;
+	}
+
+	const char* language = asql_bytes_language(bytes->type);
+	bool cut = limit != 0 && size > limit;
+	uint32_t shown = cut ? limit : size;
+
+	if (types) {
+		text_add_str(t, "BLOB(");
+
+		if (language) {
+			text_add_str(t, language);
+			text_add_str(t, ", ");
+		}
+	}
+
+	if (cut) {
+		snprintf(num, sizeof(num), "%u B: ", size);
+		text_add_str(t, num);
+	}
+
+	const uint8_t* data = as_bytes_get((as_bytes*)bytes);
+
+	for (uint32_t i = 0; i < shown; i++) {
+		char pair[2] = { hex[data[i] >> 4], hex[data[i] & 0xf] };
+		text_add(t, pair, 2);
+	}
+
+	if (cut) {
+		text_add_str(t, "...");
+	}
+
+	if (types) {
+		text_add_str(t, ")");
+	}
+}
+
+static void text_add_val(text_buf* t, const as_val* val);
+
+// The text of a list or map so far, and whether an entry needs a separator before it.
+typedef struct entries_text_s {
+	text_buf* t;
+	bool sep;
+} entries_text;
+
+static bool
+text_add_list_entry(as_val* val, void* udata)
+{
+	entries_text* e = (entries_text*)udata;
+
+	if (e->sep) {
+		text_add_str(e->t, ", ");
+	}
+
+	text_add_val(e->t, val);
+	e->sep = true;
+	return true;
+}
+
+static bool
+text_add_map_entry(const as_val* key, const as_val* val, void* udata)
+{
+	entries_text* m = (entries_text*)udata;
+
+	if (m->sep) {
+		text_add_str(m->t, ", ");
+	}
+
+	text_add_val(m->t, key);
+	text_add_str(m->t, ":");
+	text_add_val(m->t, val);
+	m->sep = true;
+	return true;
+}
+
+// A value inside a list or map, in the C client's form for every type but a blob, which is shown as at the
+// top level. A value with no text shows as <NULL>, as the C client prints it.
+static void
+text_add_val(text_buf* t, const as_val* val)
+{
+	if (val == NULL || val->count == 0) {
+		text_add_str(t, "<NULL>");
+		return;
+	}
+
+	switch (as_val_type(val)) {
+		case AS_BYTES:
+			text_add_bytes(t, (const as_bytes*)val, g_config->base.blob_limit, g_config->base.outputtypes);
+			return;
+
+		case AS_LIST: {
+			entries_text e = { .t = t, .sep = false };
+
+			text_add_str(t, "[");
+			as_list_foreach((as_list*)val, text_add_list_entry, &e);
+			text_add_str(t, "]");
+			return;
+		}
+
+		case AS_MAP: {
+			entries_text e = { .t = t, .sep = false };
+
+			text_add_str(t, "{");
+			as_map_foreach((as_map*)val, text_add_map_entry, &e);
+			text_add_str(t, "}");
+			return;
+		}
+
+		default: {
+			char* str = as_val_tostring(val);
+
+			text_add_str(t, str ? str : "<NULL>");
+			free(str);
+			return;
+		}
+	}
+}
+
+char*
+asql_bytes_str(const as_bytes* bytes, uint32_t limit, bool types)
+{
+	text_buf t = { 0 };
+
+	text_add_bytes(&t, bytes, limit, types);
+	return t.buf ? t.buf : strdup("");
+}
+
 char*
 asql_val_str(const as_val* val)
 {
 	// In some instances, C-client can return as_val with count=0.
 	// In such cases, we should not be calling as_val_to_string.
-	char* str = val->count ? as_val_tostring(val): NULL;
-	
-	// In some instances, C-client can return a NULL here ( different from AS_NIL )
-	// Example : If we have an empty non-null blob or byte-array, with valid length, size etc
-	uint32_t len = str ? (uint32_t)strlen(str): 0;
-
-	if (g_config->base.outputtypes) {
-		if (AS_GEOJSON == as_val_type(val)) {
-			len += 10;
-			char* str2 = malloc(len);
-			snprintf(str2, len, "GeoJSON(%s)", str);
-			char* c;
-			if ((c = index(str2, '"'))) {
-				*c = '\'';
-			}
-			if ((c = rindex(str2, '"'))) {
-				*c = '\'';
-			}
-			free(str);
-			str = str2;
-		}
-		else if (AS_LIST == as_val_type(val)) {
-			len += strlen("LIST") + 5;
-			char* str2 = malloc(len);
-			snprintf(str2, len, "%s('%s')", "LIST", str);
-			free(str);
-			str = str2;
-		} else if (AS_MAP == as_val_type(val)) {
-			uint32_t mflags = ((as_map*)val)->flags;
-			switch(mflags) {
-				case 1: {
-					len += strlen("KEY_ORDERED_MAP") + 5;
-					char* str2 = malloc(len);
-					snprintf(str2, len, "%s('%s')", "KEY_ORDERED_MAP", str);
-					free(str);
-					str = str2;
-					break;
-				}
-				case 3: {
-					len += strlen("KEY_VALUE_ORDERED_MAP") + 5;
-					char* str2 = malloc(len);
-					snprintf(str2, len, "%s('%s')", "KEY_VALUE_ORDERED_MAP", str);
-					free(str);
-					str = str2;
-					break;
-				}
-
-				default: {
-					len += strlen("MAP") + 5;
-					char* str2 = malloc(len);
-					snprintf(str2, len, "%s('%s')", "MAP", str);
-					free(str);
-					str = str2;
-					break;
-				}
-			}
-		}
+	if (val->count == 0) {
+		return NULL;
 	}
+
+	bool types = g_config->base.outputtypes;
+
+	if (as_val_type(val) == AS_BYTES) {
+		return asql_bytes_str((const as_bytes*)val, g_config->base.blob_limit, types);
+	}
+
+	if (as_val_type(val) == AS_LIST || as_val_type(val) == AS_MAP) {
+		text_buf body = { 0 };
+		text_add_val(&body, val);
+
+		if (! types) {
+			return body.buf;
+		}
+
+		const char* name = "LIST";
+
+		if (as_val_type(val) == AS_MAP) {
+			switch (((as_map*)val)->flags) {
+				case 1:
+					name = "KEY_ORDERED_MAP";
+					break;
+				case 3:
+					name = "KEY_VALUE_ORDERED_MAP";
+					break;
+				default:
+					name = "MAP";
+					break;
+			}
+		}
+
+		text_buf str = { 0 };
+		text_add_str(&str, name);
+		text_add_str(&str, "('");
+		text_add(&str, body.buf, body.len);
+		text_add_str(&str, "')");
+		free(body.buf);
+		return str.buf;
+	}
+
+	char* str = as_val_tostring(val);
+
+	if (types && str && AS_GEOJSON == as_val_type(val)) {
+		size_t len = strlen(str) + 10;
+		char* str2 = malloc(len);
+		snprintf(str2, len, "GeoJSON(%s)", str);
+		char* c;
+		if ((c = index(str2, '"'))) {
+			*c = '\'';
+		}
+		if ((c = rindex(str2, '"'))) {
+			*c = '\'';
+		}
+		free(str);
+		str = str2;
+	}
+
 	return str;
 }
 
