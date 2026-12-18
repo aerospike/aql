@@ -24,7 +24,11 @@ MAPS = {
     "same_text": {7: "int seven", "7": "string seven"},
     "string_keys": {"a": 1, "b": {"c": 2}},
     "long_bytes_key": {bytes(range(40)): "long"},
+    "dollar_keys": {"$blob": "not a blob", "\\x": "backslash", "a$": 1},
 }
+
+# Bins whose names start with $ or a backslash (TOOLS-4794).
+ESCAPED_BINS = {"$blob": "not a blob", "\\b": 2, "c$": 3}
 
 # A map whose keys collide at every level, 30 levels deep: {7: "x", "7": {7: "x", "7": ...}}.
 COLLIDED_DEPTH = 30
@@ -43,6 +47,8 @@ class JsonMapKeyTest(unittest.TestCase):
 
         for pk, value in MAPS.items():
             utils.as_client.put(("test", SET_NAME, pk), {"m": value}, policy={"key": aerospike.POLICY_KEY_SEND})
+
+        utils.as_client.put(("test", SET_NAME, "escaped_bins"), ESCAPED_BINS, policy={"key": aerospike.POLICY_KEY_SEND})
 
         try:
             utils.as_client.put(("test", SET_NAME, "collided"), {"m": COLLIDED}, policy={"key": aerospike.POLICY_KEY_SEND})
@@ -111,6 +117,23 @@ class JsonMapKeyTest(unittest.TestCase):
             value = pairs['"7"']
 
         self.assertEqual(value, "bottom")
+
+    def test_keys_that_start_with_dollar_get_a_backslash(self):
+        """{"$blob": "not a blob"} read as a blob. A key that starts with a backslash gets another, so \\$blob stays
+        apart from it (TOOLS-4794)."""
+        self.assertEqual(self.json_bin("dollar_keys"), {"\\$blob": "not a blob", "\\\\x": "backslash", "a$": 1})
+
+    def test_bins_that_start_with_dollar_get_a_backslash(self):
+        out = utils.run_aql(
+            [
+                "-h", self.ips[0], "-p", str(utils.PORT), "--no-config-file", "-o", "json",
+                "-c", "select * from test.{} where PK = 'escaped_bins'".format(SET_NAME),
+            ],
+            timeout=30,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr.decode(errors="replace"))
+        record = utils.json_documents(out.stdout.decode())[-1][0][0]
+        self.assertEqual(record, {"PK": "escaped_bins", "\\$blob": "not a blob", "\\\\b": 2, "c$": 3})
 
     def test_raw_output_is_unchanged(self):
         self.assertIn("MAP('{7:80048, 8:78348, 12:77999}')", self.select("int_keys", "raw"))

@@ -399,13 +399,24 @@ each_bin(const char* name, const as_val* val, void* udata)
 		return false;
 	}
 	each_bin_data* data = (each_bin_data*)udata;
-	json_obj_add_as_val(data->obj, name, val);
+
+	// A bin named $blob is \$blob, apart from {"$blob": ...}.
+	char* shown = asql_shown_name(name, false, true);
+
+	if (shown == NULL) {
+		return false;
+	}
+
+	json_obj_add_as_val(data->obj, shown, val);
+	free(shown);
 	return true;
 }
 
 // The name a map key gets in a JSON object, which the caller frees. JSON names are strings, so a string key is
 // used as it is, and any other key by its text: an integer in decimal, a blob as BLOB(<hex>) with every byte
-// whatever BLOB_LIMIT is, an HLL or vector as aql shows one, and so on. NULL if out of memory.
+// whatever BLOB_LIMIT is, an HLL or vector as aql shows one, and so on. A string key that starts with $ gets a
+// backslash in front, as \$blob, apart from aql's {"$blob": ...} forms, and one that starts with a backslash
+// gets another. NULL if out of memory.
 static char*
 key_name(const as_val* key)
 {
@@ -415,7 +426,7 @@ key_name(const as_val* key)
 
 	if (as_val_type(key) == AS_STRING) {
 		const char* str = as_string_get((as_string*)key);
-		return strdup(str ? str : "");
+		return asql_shown_name(str ? str : "", false, true);
 	}
 
 	// Every byte, so two blob keys never get the same name. A string key such as "BLOB(07)" still can.

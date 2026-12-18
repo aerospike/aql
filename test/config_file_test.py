@@ -663,4 +663,15 @@ class ConfigFileTest(unittest.TestCase):
         self.assertIn('text: "7" for the integer 7, and every byte of a blob\n', out)
         self.assertIn("in hex, as BLOB(0001ABFF). A map with two keys of the\n", out)
         self.assertNotIn("as the raw mode prints it", out)
-        self.assertIn("These forms don't change with -n.\n", out)
+        self.assertIn("These forms don't change with -n.", out)
+
+    def test_help_says_dollar_names_get_a_backslash(self):
+        out = utils.run_aql(["--options"]).stdout.decode()
+
+        self.assertIn(
+            "                      These forms don't change with -n. A bin name or string map\n"
+            "                      key that starts with $ gets a backslash in front, as \\$blob,\n"
+            "                      so it can't be taken for them, and one that starts with a\n"
+            "                      backslash gets another.\n",
+            out,
+        )

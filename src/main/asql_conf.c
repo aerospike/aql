@@ -346,7 +346,10 @@ print_config_file_option()
                     "                      a HyperLogLog is {\"$hll\": \"<base64>\"}. A vector is\n"
                     "                      {\"$vector\": [<every value>], \"type\": \"float32\"}, and\n"
                     "                      GeoJSON is {\"$geojson\": {\"type\": \"Point\", ...}}.\n"
-                    "                      These forms don't change with -n.\n");
+                    "                      These forms don't change with -n. A bin name or string map\n"
+                    "                      key that starts with $ gets a backslash in front, as \\$blob,\n"
+                    "                      so it can't be taken for them, and one that starts with a\n"
+                    "                      backslash gets another.\n");
 	fprintf(stdout, "                      Default: table\n");
 	fprintf(stdout, " -n, --outputtypes    Disable outputting types for values (e.g., GeoJSON, JSON)\n");
 	fprintf(stdout, "                      to distinguish them from generic strings, in table and\n");

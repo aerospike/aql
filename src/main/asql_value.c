@@ -107,6 +107,33 @@ asql_bin_name_check(as_error* err, const char* name)
 	return true;
 }
 
+// The name a bin or map key is shown by, which the caller frees; NULL if out of memory. With pk, as for a bin, the
+// name PK is \PK, apart from the record's key, which is shown as PK. With dollar, as in JSON, a name that starts
+// with $ gets a backslash in front, as \$blob, apart from aql's {"$blob": ...} forms. A name that starts with a
+// backslash then gets another, so that \PK and \$blob stay apart from the names shown that way.
+char*
+asql_shown_name(const char* name, bool pk, bool dollar)
+{
+	if (name == NULL) {
+		return NULL;
+	}
+
+	bool escape = name[0] == '\\' || (dollar && name[0] == '$') || (pk && strcmp(name, "PK") == 0);
+	size_t len = strlen(name);
+	char* shown = malloc(len + 2);
+
+	if (shown == NULL) {
+		return NULL;
+	}
+
+	if (escape) {
+		shown[0] = '\\';
+	}
+
+	memcpy(shown + (escape ? 1 : 0), name, len + 1);
+	return shown;
+}
+
 int
 asql_set_args(as_error* err, as_vector* udfargs, as_arraylist* arglist)
 {
