@@ -306,6 +306,9 @@ class ConfigFileTest(unittest.TestCase):
              "Invalid parameter value for `socket-timeout` in `aql` section"),
             ("aql_threadpoolsize_beyond_an_int", "[aql]\nthreadpoolsize = 4294967300\n",
              "Invalid parameter value for `threadpoolsize` in `aql` section"),
+            # TOOLS-4762: a path longer than the C client's Lua config holds once overran it.
+            ("aql_udfuser_too_long", '[aql]\nudfuser = "/{}"\n'.format("d" * 255),
+             "Invalid parameter value for `udfuser` in `aql` section: path is longer than 255 bytes"),
         ]
     )
     def test_value_of_the_wrong_type_stops(self, _, content, error):
@@ -315,6 +318,50 @@ class ConfigFileTest(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn(error, out)
         self.assertNotIn(CONNECT_FAILED, out)
+
+    # Numbers and paths on the command line (TOOLS-4762). atoi() read text as 0 and wrapped a number around, and a
+    # UDF user path longer than the C client's Lua config holds overran it.
+
+    @parameterized.expand(
+        [
+            ("port_text", ["-p", "abc"], "--port", "abc", "1 to 65535"),
+            ("port_beyond_a_port", ["--port", "75536"], "--port", "75536", "1 to 65535"),
+            ("port_zero", ["-p", "0"], "--port", "0", "1 to 65535"),
+            ("port_trailing_text", ["-p", "3000x"], "--port", "3000x", "1 to 65535"),
+            ("timeout_text", ["-T", "slow"], "--timeout", "slow", "-2147483648 to 2147483647"),
+            ("timeout_beyond_an_int", ["--timeout", "2147483648"], "--timeout", "2147483648",
+             "-2147483648 to 2147483647"),
+            ("socket_timeout_text", ["--socket-timeout", "abc"], "--socket-timeout", "abc",
+             "-2147483648 to 2147483647"),
+            ("socket_timeout_below_an_int", ["--socket-timeout", "-2147483649"], "--socket-timeout", "-2147483649",
+             "-2147483648 to 2147483647"),
+            ("threadpoolsize_text", ["-z", "4x"], "--threadpoolsize", "4x", "-2147483648 to 2147483647"),
+            ("threadpoolsize_empty", ["--threadpoolsize", ""], "--threadpoolsize", "", "-2147483648 to 2147483647"),
+        ]
+    )
+    def test_number_option_that_is_not_in_range_stops(self, _, args, opt, value, expected):
+        rc, out = self.run_aql(["--no-config-file"] + args)
+
+        self.assertNotEqual(rc, 0)
+        self.assertIn('{}: invalid value "{}", expected an integer from {}\n'.format(opt, value, expected), out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    def test_udfuser_too_long_stops(self):
+        rc, out = self.run_aql(["--no-config-file", "-u", "/" + "d" * 255])
+
+        self.assertNotEqual(rc, 0)
+        self.assertIn("--udfuser: path is longer than 255 bytes\n", out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    @parameterized.expand([("option", False), ("config_file", True)])
+    def test_udfuser_of_255_bytes_is_taken(self, _, in_config_file):
+        path = "/" + "d" * 254
+        args = ["--only-config-file", self.config('[aql]\nudfuser = "{}"\n'.format(path))] if in_config_file \
+            else ["--no-config-file", "-u", path]
+        rc, out = self.run_aql(args)
+
+        self.assertIn(CONNECT_FAILED, out)
+        self.assertNotIn("longer than", out)
 
     # The Secret Agent's CA file.
 

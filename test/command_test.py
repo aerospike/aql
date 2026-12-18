@@ -114,6 +114,8 @@ class TypedValueTest(unittest.TestCase):
     @parameterized.expand(
         [
             ("int", "INT('42')", 42),
+            ("int64_max", "INT('9223372036854775807')", 2**63 - 1),
+            ("int64_min", "INT('-9223372036854775808')", -(2**63)),
             ("decimal", "DECIMAL('42')", 42),
             ("numeric", "NUMERIC(42)", 42),
             ("cast_as_int", "CAST('123' AS INT)", 123),
@@ -158,6 +160,9 @@ class TypedValueTest(unittest.TestCase):
             ("bool", "BOOL('maybe')", "Cannot cast"),
             ("empty_int", "INT('')", "Cannot cast"),
             ("cast_empty_as_int", "CAST('' AS INT)", "Cannot cast"),
+            # TOOLS-4762: a number beyond an int64 was stored as INT64_MAX or INT64_MIN.
+            ("int_beyond_int64", "INT('99999999999999999999')", "Cannot cast"),
+            ("cast_below_int64_as_int", "CAST('-9223372036854775809' AS INT)", "Cannot cast"),
             ("empty_float", 'FLOAT("")', "Cannot cast"),
             ("empty_bool", "BOOL('')", "Cannot cast"),
             ("unknown_type", "CAST('1' AS NOSUCH)", "Unsupported command format"),
@@ -310,6 +315,23 @@ class SettingTest(unittest.TestCase):
 
         self.assertIn("Unsupported command format", out)
         self.assertEqual(out.count("{} = 2500\n".format(name.upper())), 2, out)
+
+    def test_set_lua_userpath_refuses_a_path_too_long_for_the_client(self):
+        """The C client's Lua config holds 255 bytes, and cut a longer path short while GET showed it whole (TOOLS-4762).
+        The setting keeps its value."""
+        longest = "/" + "d" * 254
+        out = aql("set lua_userpath {0}; set lua_userpath {0}x; get lua_userpath".format(longest))
+
+        self.assertIn("LUA_USERPATH: path is longer than 255 bytes\n", out)
+        self.assertEqual(out.count("LUA_USERPATH = {}\n".format(longest)), 2, out)
+
+    def test_reset_output_reaches_the_renderer(self):
+        """RESET OUTPUT once set the setting back to TABLE, but left the rows in the mode it reset (TOOLS-4762)."""
+        utils.as_client.put((NS, "settings", "reset-output"), {"a": 1})
+        out = aql("set output json; reset output; select * from test.settings where pk = 'reset-output'")
+
+        self.assertIn("1 row in set", out)
+        self.assertNotIn('"Status"', out)
 
     def test_set_takes_a_negative_int(self):
         out = aql("set record_ttl -1; get record_ttl")
@@ -603,3 +625,23 @@ class ConfigFileOptionTest(unittest.TestCase):
 
         self.assertIn("Invalid parameter value for `port` in `cluster` section.", out)
         self.assertNotIn("TIMEOUT = ", out)
+
+
+class CommandLineOptionTest(unittest.TestCase):
+    """The numbers given on the command line, shown with GET against a server."""
+
+    def test_number_options(self):
+        out = aql("get timeout; get socket_timeout", ["-T", "2500", "--socket-timeout", "-1", "-z", "4"])
+
+        self.assertIn("TIMEOUT = 2500\n", out)
+        self.assertIn("SOCKET_TIMEOUT = -1\n", out)
+
+    def test_port_beyond_a_port_is_refused(self):
+        """65536 + 10000 once wrapped around in the C client's 16-bit port, to the server's port 10000 (TOOLS-4762)."""
+        port = str(2**16 + utils.PORT)
+        out = utils.run_aql(["--no-config-file", "-h", utils.SERVER_IP, "-p", port, "-c", "show namespaces"], timeout=60)
+        text = out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+
+        self.assertNotEqual(out.returncode, 0, text)
+        self.assertIn('--port: invalid value "{}", expected an integer from 1 to 65535\n'.format(port), text)
+        self.assertNotIn('"test"', text)
