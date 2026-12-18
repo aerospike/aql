@@ -763,6 +763,17 @@ class BlobTest(unittest.TestCase):
     def test_json_primary_key(self):
         self.assertEqual(rows("select * from test.blobkey")[0]["PK"], {"$blob": b64(b"\x01\x02")})
 
+    def test_vector_that_does_not_decode(self):
+        """Bytes of the vector type that aren't a vector show by their size, and as a blob in JSON (TOOLS-4764).
+        Database 8.2.0 and earlier store such bytes without checking them; a server that refuses them skips."""
+        aql("execute blobs.typed('badvec', '0102', 16) on test.blobs where pk = 'typed'")
+
+        if "badvec" not in stored("blobs", "typed"):
+            self.skipTest("the server refuses malformed vectors")
+
+        self.assertIn("badvec: VECTOR(2 B)\n", self.raw("select badvec from test.blobs where pk = 'typed'"))
+        self.assertEqual(self.json_record("typed")["badvec"], {"$blob": b64(b"\x01\x02"), "type": "vector"})
+
 
 class InteractiveTest(unittest.TestCase):
     """aql at a terminal, with its readline prompt and history."""
