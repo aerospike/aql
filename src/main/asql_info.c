@@ -21,6 +21,8 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 
 #include <aerospike/aerospike.h>
 #include <aerospike/aerospike_info.h>
@@ -184,6 +186,9 @@ asql_info(asql_config* c, aconfig* ac)
 // Local Helpers.
 //
 
+// The largest UDF file aql sends, far above any Lua module the server would take.
+#define UDF_FILE_MAX_SIZE (16 * 1024 * 1024)
+
 static int
 udfput(asql_config* c, info_config* ic)
 {
@@ -206,38 +211,54 @@ udfput(asql_config* c, info_config* ic)
 		return false;
 	}
 
-	// determine the file-size
-	int rv = fseek(file, 0, SEEK_END);
-	if (rv != 0) {
-		g_renderer->render_error(rv, "file-seek operation failed", NULL);
+	// Only a regular file has a size to read up to: a directory, a device such as /dev/zero or a pipe is refused.
+	struct stat st;
+	char err_msg[1024];
+
+	if (fstat(fileno(file), &st) != 0) {
+		snprintf(err_msg, sizeof(err_msg), "Cannot read file %s: %s", udf_file_path, strerror(errno));
+		g_renderer->render_error(errno, err_msg, NULL);
+		fclose(file);
 		return false;
 	}
 
-	long file_size = ftell(file);
-	if (file_size == -1L) {
-		g_renderer->render_error(rv, "ftell operation failed", NULL);
+	if (! S_ISREG(st.st_mode)) {
+		snprintf(err_msg, sizeof(err_msg), "Cannot register %s: not a regular file", udf_file_path);
+		g_renderer->render_error(-1, err_msg, NULL);
+		fclose(file);
 		return false;
 	}
 
-	rewind(file);
+	if (st.st_size == 0 || st.st_size > UDF_FILE_MAX_SIZE) {
+		snprintf(err_msg, sizeof(err_msg), "Cannot register %s: its size, %lld bytes, isn't from 1 to %d",
+				udf_file_path, (long long)st.st_size, UDF_FILE_MAX_SIZE);
+		g_renderer->render_error(-1, err_msg, NULL);
+		fclose(file);
+		return false;
+	}
+
+	size_t file_size = (size_t)st.st_size;
 
 	// Read the file's content into a local buffer.
-	uint8_t* content = (uint8_t*)malloc(sizeof(uint8_t)* file_size);
+	uint8_t* content = (uint8_t*)malloc(file_size);
 
 	if (!content) {
 		g_renderer->render_error(-126, "Script content allocation failed",
 		                         NULL);
+		fclose(file);
 		return false;
 	}
 
-	uint8_t* p_write = content;
-	int read = (int)fread(p_write, 1, 512, file);
-	int size = 0;
+	// The whole file, and nothing past the size it had: a file that changes while it's read is refused.
+	size_t size = fread(content, 1, file_size, file);
 
-	while (read) {
-		size += read;
-		p_write += read;
-		read = (int)fread(p_write, 1, 512, file);
+	if (size != file_size || fgetc(file) != EOF || ferror(file)) {
+		snprintf(err_msg, sizeof(err_msg), "Cannot register %s: the file changed while it was read",
+				udf_file_path);
+		g_renderer->render_error(-1, err_msg, NULL);
+		free(content);
+		fclose(file);
+		return false;
 	}
 
 	fclose(file);

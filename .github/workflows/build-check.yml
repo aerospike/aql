@@ -182,6 +182,28 @@ jobs:
           echo "Installer build succeeded:"
           find pkg/target -maxdepth 2 -name "*.${{ matrix.pkg }}" -type f
 
+      # Only the release workflow installs the package and compares what it declares with what aql loads, so
+      # check the declared OpenSSL here, on every push.
+      - name: Check the .${{ matrix.pkg }} declares the host's OpenSSL
+        run: |
+          set -euo pipefail
+          pkg=$(find pkg/target -maxdepth 2 -name "*.${{ matrix.pkg }}" -type f | head -1)
+          case "${{ matrix.pkg }}" in
+            deb)
+              depends=$(dpkg-deb -f "$pkg" Depends)
+              expected='libssl3 | libssl3t64'
+              ;;
+            rpm)
+              depends=$(rpm -qp --requires "$pkg")
+              expected='openssl-libs'
+              ;;
+          esac
+          echo "$depends"
+          if ! grep -qF "$expected" <<<"$depends"; then
+            echo "::error::$pkg doesn't declare $expected" >&2
+            exit 1
+          fi
+
   # docker/docker-entrypoint.sh is the tools image's entrypoint. The release
   # workflow's docker smoke test is the only other thing that executes it, and
   # that is workflow_dispatch-only, so unit-test it here against a fixture on

@@ -161,7 +161,7 @@ class TlsTest(unittest.TestCase):
         self.assertIn("Error -10: Failed to connect", out)
 
     def test_default_uses_tls13(self):
-        """R19: with its default TLS options, aql connects to a node that allows only TLS 1.3."""
+        """With its default TLS options, aql connects to a node that allows only TLS 1.3 (TOOLS-4722)."""
         self.assert_connected(*self.aql(self.tls13_port))
 
     def test_default_uses_tls12_on_a_server_without_tls13(self):
@@ -180,7 +180,7 @@ class TlsTest(unittest.TestCase):
 
     @parameterized.expand([("tls13", "TLSv1.3", "tls12_port"), ("tls12", "TLSv1.2", "tls13_port")])
     def test_one_version_is_refused_by_a_server_without_it(self, _, protocols, port):
-        """R16: a client that allows only one version fails with a TLS protocol error."""
+        """A client that allows only one version fails with a TLS protocol error (TOOLS-4722)."""
         self.assert_refused(*self.aql(getattr(self, port), ["--tls-protocols", protocols]))
 
     def test_config_file_protocols_apply(self):
@@ -192,10 +192,15 @@ class TlsTest(unittest.TestCase):
 
     @parameterized.expand([("aes_256", "TLS_AES_256_GCM_SHA384"), ("aes_128", "TLS_AES_128_GCM_SHA256")])
     def test_tls13_cipher_suite(self, _, suite):
-        rc, out = self.aql(self.tls13_port, ["--tls-protocols", "TLSv1.3", "--tls-cipher-suite", suite])
+        """The server takes both suites, so connecting alone doesn't show the option applied: -v shows the client's
+        cipher list, which holds only the suite named."""
+        rc, out = self.aql(self.tls13_port, ["-v", "--tls-protocols", "TLSv1.3", "--tls-cipher-suite", suite])
+        other = ({"TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256"} - {suite}).pop()
 
         self.assert_connected(rc, out)
         self.assertNotIn("WARN", out)
+        self.assertIn("cipher 1: " + suite, out)
+        self.assertNotIn(other, out)
 
     def test_cipher_suite_without_tls13_names_warns(self):
         """A cipher list written for TLS 1.2 still connects over TLS 1.3, on OpenSSL's default suites."""

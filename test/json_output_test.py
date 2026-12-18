@@ -1,10 +1,12 @@
 """JSON output of maps whose keys aren't all strings (TOOLS-4614).
 
-JSON names are strings, so aql names a key that isn't one by its text, as raw output prints it. A map with two
-keys of the same text, such as 7 and "7", is an array of [key, value] pairs instead, which keeps both.
+JSON names are strings, so aql names a key that isn't one by its text: an integer in decimal, and a blob as
+BLOB(<hex>) with every byte, whatever BLOB_LIMIT is. A map with two keys of the same text, such as 7 and "7", is an
+array of [key, value] pairs instead, which keeps both.
 """
 
 import json
+import time
 import unittest
 
 import aerospike
@@ -21,7 +23,15 @@ MAPS = {
     "in_list": [{1: "one"}],
     "same_text": {7: "int seven", "7": "string seven"},
     "string_keys": {"a": 1, "b": {"c": 2}},
+    "long_bytes_key": {bytes(range(40)): "long"},
 }
+
+# A map whose keys collide at every level, 30 levels deep: {7: "x", "7": {7: "x", "7": ...}}.
+COLLIDED_DEPTH = 30
+COLLIDED = "bottom"
+
+for _ in range(COLLIDED_DEPTH):
+    COLLIDED = {7: "x", "7": COLLIDED}
 
 
 class JsonMapKeyTest(unittest.TestCase):
@@ -34,18 +44,25 @@ class JsonMapKeyTest(unittest.TestCase):
         for pk, value in MAPS.items():
             utils.as_client.put(("test", SET_NAME, pk), {"m": value}, policy={"key": aerospike.POLICY_KEY_SEND})
 
-    def select(self, pk: str, mode: str) -> str:
+        try:
+            utils.as_client.put(("test", SET_NAME, "collided"), {"m": COLLIDED}, policy={"key": aerospike.POLICY_KEY_SEND})
+            cls.collided_stored = True
+        except aerospike.exception.AerospikeError:
+            cls.collided_stored = False
+
+    def select(self, pk: str, mode: str, args=()) -> str:
         out = utils.run_aql(
             [
                 "-h", self.ips[0], "-p", str(utils.PORT), "--no-config-file", "-o", mode,
                 "-c", "select m from test.{} where PK = '{}'".format(SET_NAME, pk),
-            ]
+            ] + list(args),
+            timeout=30,
         )
         self.assertEqual(out.returncode, 0, out.stderr.decode(errors="replace"))
         return out.stdout.decode()
 
-    def json_bin(self, pk: str):
-        out = self.select(pk, "json")
+    def json_bin(self, pk: str, args=()):
+        out = self.select(pk, "json", args)
         records = json.loads(out[out.index("["):])[0]
         self.assertEqual(len(records), 1, out)
         return records[0]["m"]
@@ -58,8 +75,8 @@ class JsonMapKeyTest(unittest.TestCase):
         """The server orders integer keys first, so the string keys were lost too."""
         self.assertEqual(self.json_bin("mixed_keys"), {"2": "two", "a": 1, "c": 3})
 
-    def test_bytes_key_is_named_as_aql_prints_it(self):
-        """As BLOB(01FF), so it can't be named as a string key is (TOOLS-4763)."""
+    def test_bytes_key_is_named_by_its_bytes(self):
+        """As BLOB(01FF), so it can't be named as another blob key is (TOOLS-4763)."""
         self.assertEqual(self.json_bin("bytes_key"), {"BLOB(01FF)": "blob"})
 
     def test_nested_map(self):
@@ -73,6 +90,27 @@ class JsonMapKeyTest(unittest.TestCase):
 
     def test_string_keys_are_unchanged(self):
         self.assertEqual(self.json_bin("string_keys"), {"a": 1, "b": {"c": 2}})
+
+    def test_long_bytes_key_has_every_byte(self):
+        """The name has every byte whatever BLOB_LIMIT is, unlike a blob in raw output (TOOLS-4794)."""
+        name = "BLOB({})".format(bytes(range(40)).hex().upper())
+        self.assertEqual(self.json_bin("long_bytes_key", ["--blob-limit", "1"]), {name: "long"})
+
+    def test_keys_that_collide_at_every_level(self):
+        """Each value was converted twice on a collision, so 30 levels took 2^31 conversions (TOOLS-4794)."""
+        if not self.collided_stored:
+            self.skipTest("the server refuses a map nested {} levels deep".format(COLLIDED_DEPTH))
+
+        start = time.time()
+        value = self.json_bin("collided")
+        self.assertLess(time.time() - start, 30)
+
+        for _ in range(COLLIDED_DEPTH):
+            pairs = dict((json.dumps(k), v) for k, v in value)
+            self.assertEqual(pairs["7"], "x")
+            value = pairs['"7"']
+
+        self.assertEqual(value, "bottom")
 
     def test_raw_output_is_unchanged(self):
         self.assertIn("MAP('{7:80048, 8:78348, 12:77999}')", self.select("int_keys", "raw"))

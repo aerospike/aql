@@ -128,7 +128,9 @@ static struct option options[] =
 	{"tls-keyfile-password", optional_argument, 0, 1012},
 	{"threadpoolsize", required_argument, 0, 'z'},
 	{"outputmode", required_argument, 0, 'o'},
-	{"outputtypes", no_argument, 0, 'n'},
+	// -n takes no value, so a cluster such as -nc still works. The long option takes one, which 9.3 required, and
+	// ignores it.
+	{"outputtypes", optional_argument, 0, 'n'},
 	{"blob-limit", required_argument, 0, 1020},
 	{"timeout", required_argument, 0, 'T'},
 	{"socket-timeout", required_argument, 0, 1013},
@@ -173,7 +175,8 @@ static const char* sa_apply(asql_sa_config* sa, const char* address, const char*
 static void sa_set_cafile(asql_sa_config* sa, const char* path, const char* opt);
 
 static bool config_str(toml_table_t* curtab, const char* name, char** ptr);
-static bool config_int(toml_table_t* curtab, const char* name, int* ptr, int min, int max);
+static bool config_int(toml_table_t* curtab, const char* name, int* ptr, int min, int max, const char* section,
+		char errbuf[]);
 static bool config_bool(toml_table_t* curtab, const char* name, bool* ptr);
 static bool config_cluster(toml_table_t* conftab, asql_config* c, const char* instance, char errbuf[]);
 static bool config_aql(toml_table_t* conftab, asql_config* c, const char* instance, char errbuf[]);
@@ -181,10 +184,11 @@ static bool config_secret_agent(toml_table_t* conftab, asql_config* c, const cha
 static bool config_include(toml_table_t* conftab, asql_config* c, const char* instance, int level);
 
 static void config_skipped(asql_config* c, const char* path, const char* reason, bool agent_read);
-static bool config_unreadable(asql_config* c, const char* fname, conf_file_kind kind, int err);
+static bool config_open_failed(asql_config* c, const char* fname, conf_file_kind kind, int err);
 static bool user_config_path(char* path, size_t size);
 
-static bool config_from_dir(asql_config* c, const char* instance, char* dirname, int level);
+static bool config_from_dir(asql_config* c, const char* instance, const char* dirname, int level, bool named);
+static void dir_walks_free(void);
 static bool config_from_file(asql_config* c, const char* instance, const char* fname, int level,
 		conf_file_kind kind, bool* agent_read);
 static bool config_from_files(asql_config* c, const char* instance, const char* cmd_config_fname);
@@ -334,23 +338,26 @@ print_config_file_option()
 	fprintf(stdout, " -o, --outputmode=mode\n");
 	fprintf(stdout, "                      Set the output mode. (json | table | raw | mute)\n");
 	fprintf(stdout, "                      In json, a map key that isn't a string is named by its\n"
-                    "                      text, as the raw mode prints it: \"7\" for the integer 7,\n"
-                    "                      and BLOB(0001ABFF) for bytes. A map with two keys of the\n"
+                    "                      text: \"7\" for the integer 7, and every byte of a blob\n"
+                    "                      in hex, as BLOB(0001ABFF). A map with two keys of the\n"
                     "                      same text, such as 7 and \"7\", is an array of [key, value]\n"
                     "                      pairs. A blob value is {\"$blob\": \"<base64>\"}, with a\n"
                     "                      \"type\" for one a language serialized, such as \"java\", and\n"
                     "                      a HyperLogLog is {\"$hll\": \"<base64>\"}. A vector is\n"
                     "                      {\"$vector\": [<every value>], \"type\": \"float32\"}, and\n"
-                    "                      GeoJSON is {\"$geojson\": {\"type\": \"Point\", ...}}.\n");
+                    "                      GeoJSON is {\"$geojson\": {\"type\": \"Point\", ...}}.\n"
+                    "                      These forms don't change with -n.\n");
 	fprintf(stdout, "                      Default: table\n");
 	fprintf(stdout, " -n, --outputtypes    Disable outputting types for values (e.g., GeoJSON, JSON)\n");
-	fprintf(stdout, "                      to distinguish them from generic strings\n");
+	fprintf(stdout, "                      to distinguish them from generic strings, in table and\n");
+	fprintf(stdout, "                      raw output. Takes no value.\n");
 	fprintf(stdout, " --blob-limit=bytes   Show at most this many bytes of a blob in table and raw\n"
                     "                      output, as BLOB(<size> B: <hex>...), and of a vector's\n"
                     "                      values, as VECTOR(float32[768]: 0.12, -0.5, ...), at least\n"
                     "                      one value. 0 shows every byte and value.\n"
                     "                      JSON output always shows every byte.\n"
-                    "                      Default: 32 at a terminal, otherwise 0\n");
+                    "                      Default: 32 at a terminal, otherwise 0. A pseudo-terminal,\n"
+                    "                      as under ssh -t or docker exec -t, is a terminal.\n");
 	fprintf(stdout, " -T, --timeout=ms     Set the timeout (ms) for commands. Default: 1000\n");
 	fprintf(stdout, " --socket-timeout=ms  Set the socket idle timeout (ms) for commands.\n");
 	fprintf(stdout, "                      Default: same as C client\n");
@@ -489,18 +496,19 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 	config_default(conf, instance);
 
 	if (read_conf_files) {
-		if (read_only_conf_file) {
-			if (! config_from_file(conf, instance, config_fname, 0, CONF_NAMED, NULL)) {
-				return false;
-			}
-		} else {
-			if (! config_from_files(conf, instance, config_fname)) {
-				return false;
-			}
+		bool loaded = read_only_conf_file ? config_from_file(conf, instance, config_fname, 0, CONF_NAMED, NULL) :
+				config_from_files(conf, instance, config_fname);
+
+		dir_walks_free();
+
+		if (! loaded) {
+			return false;
 		}
 	} else {
-		if (read_only_conf_file) {
-			fprintf(stderr, "--no-config-file and only-config-file are mutually exclusive option. Please enable only one.\n");
+		// --config-file would be ignored, so it's refused too.
+		if (config_fname) {
+			fprintf(stderr, "--no-config-file and %s are mutually exclusive option. Please enable only one.\n",
+					read_only_conf_file ? "only-config-file" : "config-file");
 			return false;
 		}
 	}
@@ -562,7 +570,7 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 				break;
 
 			case 'p':
-				// The C client takes a 16-bit port, which a larger number wrapped around in.
+				// The C client takes a 16-bit port, so a larger number would wrap around.
 				if (! option_int("--port", optarg, 1, 65535, &base->port)) {
 					return false;
 				}
@@ -678,11 +686,15 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 				break;
 
 			case 'n':
+				// As in 9.3, any value turns types off.
+				if (optarg) {
+					fprintf(stderr, "--outputtypes takes no value; types are off\n");
+				}
 				base->outputtypes = false;
 				break;
 
 			case 'T':
-				if (! option_int("--timeout", optarg, INT_MIN, INT_MAX, &base->timeout_ms)) {
+				if (! option_int("--timeout", optarg, 0, INT_MAX, &base->timeout_ms)) {
 					return false;
 				}
 				break;
@@ -1128,15 +1140,12 @@ set(uint16_t i, char* value)
 			break;
 		}
 		case ASQL_SET_OPTION_TYPE_INT: {
-			// The whole value must be a decimal int that the setting's check, if any, takes, or the setting
-			// keeps its value.
+			// A value that isn't a whole decimal integer in the setting's range leaves the setting as it was.
 			int ival;
 
-			if (! parse_int(value, INT_MIN, INT_MAX, &ival)) {
-				return false;
-			}
-
-			if (table[i].validate && ! table[i].validate(&ival)) {
+			if (! parse_int(value, table[i].min, table[i].max, &ival)) {
+				fprintf(stderr, "%s: invalid value \"%s\", expected an integer from %d to %d\n", table[i].name,
+						value, table[i].min, table[i].max);
 				return false;
 			}
 
@@ -1215,12 +1224,11 @@ config_str(toml_table_t* curtab, const char* name, char** ptr)
 		return false;
 	}
 
-	// The value it replaces may be a password.
-	password_free(*ptr);
-	*ptr = NULL;
-
+	// A value of another type leaves the old value as it was.
 	char* sval;
 	if (0 == toml_rtos(value, &sval)) {
+		// The value it replaces may be a password.
+		password_free(*ptr);
 		*ptr = sval;
 		return true;
 	}
@@ -1229,7 +1237,8 @@ config_str(toml_table_t* curtab, const char* name, char** ptr)
 
 // False for a value outside [min, max], which would otherwise wrap around in the int.
 static bool
-config_int(toml_table_t* curtab, const char* name, int* ptr, int min, int max)
+// A number out of range says what the range is, as the command line does. The caller reports any other error.
+config_int(toml_table_t* curtab, const char* name, int* ptr, int min, int max, const char* section, char errbuf[])
 {
 	const char* value = toml_raw_in(curtab, name);
 	if (! value) {
@@ -1237,11 +1246,19 @@ config_int(toml_table_t* curtab, const char* name, int* ptr, int min, int max)
 	}
 
 	int64_t ival;
-	if (0 == toml_rtoi(value, &ival) && ival >= min && ival <= max) {
-		*ptr = (int)ival;
-		return true;
+	if (0 != toml_rtoi(value, &ival)) {
+		return false;
 	}
-	return false;
+
+	if (ival < min || ival > max) {
+		snprintf(errbuf, ERR_BUF_SIZE,
+				"Invalid parameter value for `%s` in `%s` section: expected an integer from %d to %d.\n", name,
+				section, min, max);
+		return false;
+	}
+
+	*ptr = (int)ival;
+	return true;
 }
 
 static bool
@@ -1292,7 +1309,7 @@ config_aql(toml_table_t* conftab, asql_config* c, const char* instance, char err
 		bool status;
 
 		if (! strcasecmp("threadpoolsize", name)) {
-			status = config_int(curtab, name, &c->base.threadpoolsize, INT_MIN, INT_MAX);
+			status = config_int(curtab, name, &c->base.threadpoolsize, INT_MIN, INT_MAX, aql, errbuf);
 
 		} else if (! strcasecmp("outputmode", name)) {
 			char* mode = NULL;
@@ -1317,22 +1334,30 @@ config_aql(toml_table_t* conftab, asql_config* c, const char* instance, char err
 			status = config_bool(curtab, name, &c->base.outputtypes);
 
 		} else if (! strcasecmp("blob-limit", name)) {
-			status = config_int(curtab, name, &c->base.blob_limit, 0, INT_MAX);
+			status = config_int(curtab, name, &c->base.blob_limit, 0, INT_MAX, aql, errbuf);
 
 		} else if (! strcasecmp("timeout", name)) {
-			status = config_int(curtab, name, &c->base.timeout_ms, INT_MIN, INT_MAX);
+			status = config_int(curtab, name, &c->base.timeout_ms, 0, INT_MAX, aql, errbuf);
 
 		} else if (! strcasecmp("socket-timeout", name)) {
-			status = config_int(curtab, name, &c->base.socket_timeout_ms, INT_MIN, INT_MAX);
+			status = config_int(curtab, name, &c->base.socket_timeout_ms, INT_MIN, INT_MAX, aql, errbuf);
 
 		} else if (! strcasecmp("udfuser", name)) {
-			status = config_str(curtab, name, &c->base.lua_userpath);
+			// Checked before it replaces the path, so a refused path is never in effect.
+			char* path = NULL;
+			status = config_str(curtab, name, &path);
 
-			if (status && ! lua_userpath_fits(c->base.lua_userpath)) {
+			if (status && ! lua_userpath_fits(path)) {
+				free(path);
 				snprintf(errbuf, ERR_BUF_SIZE,
 						"Invalid parameter value for `%s` in `%s` section: path is longer than %d bytes\n",
 						name, aql, AS_CONFIG_PATH_MAX_LEN);
 				return false;
+			}
+
+			if (status) {
+				free(c->base.lua_userpath);
+				c->base.lua_userpath = path;
 			}
 
 		} else {
@@ -1342,8 +1367,10 @@ config_aql(toml_table_t* conftab, asql_config* c, const char* instance, char err
 		}
 
 		if (! status) {
-			snprintf(errbuf, ERR_BUF_SIZE, "Invalid parameter value for `%s` in `%s` section\n",
-					name, aql);
+			if (! errbuf[0]) {
+				snprintf(errbuf, ERR_BUF_SIZE, "Invalid parameter value for `%s` in `%s` section\n",
+						name, aql);
+			}
 			return false;
 		}
 	}
@@ -1380,7 +1407,7 @@ config_cluster(toml_table_t* conftab, asql_config* c, const char* instance, char
 			status = config_bool(curtab, name, &c->base.use_services_alternate);
 
 		} else if (! strcasecmp("port", name)) {
-			status = config_int(curtab, name, &c->base.port, 1, 65535);
+			status = config_int(curtab, name, &c->base.port, 1, 65535, cluster, errbuf);
 
 		} else if (! strcasecmp("user", name)) {
 			status = config_str(curtab, name, &c->base.user);
@@ -1436,8 +1463,10 @@ config_cluster(toml_table_t* conftab, asql_config* c, const char* instance, char
 		}
 
 		if (! status) {
-			snprintf(errbuf, ERR_BUF_SIZE, "Invalid parameter value for `%s` in `%s` section.\n",
-					name, cluster);
+			if (! errbuf[0]) {
+				snprintf(errbuf, ERR_BUF_SIZE, "Invalid parameter value for `%s` in `%s` section.\n",
+						name, cluster);
+			}
 			return false;
 		}
 	}
@@ -1459,7 +1488,15 @@ config_sa_port(toml_table_t* curtab, const char* name, char** ptr)
 
 	char port[32];
 	snprintf(port, sizeof(port), "%lld", (long long)ival);
-	*ptr = strdup(port);
+
+	char* copy = strdup(port);
+
+	if (copy == NULL) {
+		return false;
+	}
+
+	free(*ptr);
+	*ptr = copy;
 	return true;
 }
 
@@ -1605,23 +1642,123 @@ config_skipped(asql_config* c, const char* path, const char* reason, bool agent_
 		fprintf(stderr, "Skipped config file %s\n", path);
 	}
 
-	if (! agent_read && ! c->base.sa.skipped_file) {
-		c->base.sa.skipped_file = strdup(path);
+	// The flag, not the copy of the path, refuses secrets, so it holds when strdup() fails.
+	if (! agent_read) {
+		if (! c->base.sa.skipped) {
+			c->base.sa.skipped_file = strdup(path);
+		}
+		c->base.sa.skipped = true;
 	}
 }
 
+// The directories include walks have read in this run, so a link loop, or a directory included again from a file
+// in it, is read once.
+typedef struct dir_id_s {
+	dev_t dev;
+	ino_t ino;
+} dir_id;
+
+static dir_id* s_walked_dirs = NULL;
+static size_t s_walked_count = 0;
+static size_t s_walked_cap = 0;
+
+// Config files opened in this run. Includes multiply them, so a run stops past this many.
+#define CONF_FILES_MAX 1000
+static uint32_t s_files_opened = 0;
+
+// False if it was walked already. On out of memory, *added is false.
 static bool
-config_from_dir(asql_config* c, const char* instance, char* dirname, int level)
+dir_first_walk(const struct stat* st, bool* added)
+{
+	*added = false;
+
+	for (size_t i = 0; i < s_walked_count; i++) {
+		if (s_walked_dirs[i].dev == st->st_dev && s_walked_dirs[i].ino == st->st_ino) {
+			return false;
+		}
+	}
+
+	if (s_walked_count == s_walked_cap) {
+		size_t cap = s_walked_cap ? s_walked_cap * 2 : 16;
+		dir_id* dirs = realloc(s_walked_dirs, cap * sizeof(dir_id));
+
+		if (dirs == NULL) {
+			return true;
+		}
+
+		s_walked_dirs = dirs;
+		s_walked_cap = cap;
+	}
+
+	s_walked_dirs[s_walked_count].dev = st->st_dev;
+	s_walked_dirs[s_walked_count].ino = st->st_ino;
+	s_walked_count++;
+	*added = true;
+	return true;
+}
+
+static void
+dir_walks_free(void)
+{
+	free(s_walked_dirs);
+	s_walked_dirs = NULL;
+	s_walked_count = 0;
+	s_walked_cap = 0;
+	s_files_opened = 0;
+}
+
+// A device that reads as empty, such as a link a Kubernetes mount uses to turn a file off.
+static bool
+is_dev_null(const struct stat* st)
+{
+	struct stat null_st;
+	return S_ISCHR(st->st_mode) && stat("/dev/null", &null_st) == 0 && st->st_rdev == null_st.st_rdev;
+}
+
+// named is true for the directory an [include] names, and false for a directory found in one, whose failure is a
+// skip: a root-only lost+found, or a Kubernetes "..<timestamp>" directory replaced while it's read.
+static bool
+config_from_dir(asql_config* c, const char* instance, const char* dirname, int level, bool named)
 {
 	DIR* dp;
 	struct dirent* entry;
 
 	if ((dp = opendir(dirname)) == NULL) {
 		fprintf(stderr, "Failed to open directory %s: %s\n", dirname, strerror(errno));
+
+		if (named) {
+			c->base.sa.load_stopped = true;
+		}
 		return false;
 	}
 
-	while ((entry = readdir(dp)) != NULL) {
+	struct stat dir_st;
+	bool added;
+
+	if (fstat(dirfd(dp), &dir_st) != 0) {
+		fprintf(stderr, "Failed to read directory %s: %s\n", dirname, strerror(errno));
+		closedir(dp);
+
+		if (named) {
+			c->base.sa.load_stopped = true;
+		}
+		return false;
+	}
+
+	if (! dir_first_walk(&dir_st, &added)) {
+		closedir(dp);
+		return true;
+	}
+
+	if (! added) {
+		closedir(dp);
+		config_skipped(c, dirname, "out of memory", false);
+		return true;
+	}
+
+	// readdir() returns NULL at the end and on an error, which only errno tells apart. The loop's continues skip
+	// anything at the end of its body, so errno is reset in its condition.
+	while ((errno = 0, (entry = readdir(dp)) != NULL)) {
 
 		if (strcmp(".", entry->d_name) == 0
 				|| strcmp("..", entry->d_name) == 0) {
@@ -1638,10 +1775,9 @@ config_from_dir(asql_config* c, const char* instance, char* dirname, int level)
 			continue;
 		}
 
-		// As in asadm, a link to a file is followed, but not a link to a directory, so a link loop is not walked.
-		bool link = S_ISLNK(statbuf.st_mode);
-
-		if (link && stat(path, &statbuf) != 0) {
+		// A link is followed, to a file or to a directory, as in a Kubernetes ConfigMap mount
+		// ("..data -> ..<timestamp>"). A directory is read once, so a link loop ends.
+		if (S_ISLNK(statbuf.st_mode) && stat(path, &statbuf) != 0) {
 			config_skipped(c, path, strerror(errno), false);
 			continue;
 		}
@@ -1649,14 +1785,17 @@ config_from_dir(asql_config* c, const char* instance, char* dirname, int level)
 		bool loaded = true;
 		bool agent_read = false;
 
-		if (S_ISDIR(statbuf.st_mode) && ! link) {
-			loaded = config_from_dir(c, instance, path, level);
+		if (S_ISDIR(statbuf.st_mode)) {
+			loaded = config_from_dir(c, instance, path, level, false);
 		} else if (S_ISREG(statbuf.st_mode)) {
 			loaded = config_from_file(c, instance, path, level, CONF_IN_DIR, &agent_read);
+		} else if (! is_dev_null(&statbuf)) {
+			// A FIFO, socket or device isn't read, and may have been meant to hold settings.
+			config_skipped(c, path, "not a regular file", false);
 		}
 
 		if (! loaded) {
-			if (c->base.sa.section_rejected) {
+			if (c->base.sa.section_rejected || c->base.sa.load_stopped) {
 				closedir(dp);
 				return false;
 			}
@@ -1666,7 +1805,19 @@ config_from_dir(asql_config* c, const char* instance, char* dirname, int level)
 		}
 	}
 
+	// Files past a read error weren't read.
+	int read_errno = errno;
 	closedir(dp);
+
+	if (read_errno != 0) {
+		fprintf(stderr, "Failed to read directory %s: %s\n", dirname, strerror(read_errno));
+
+		if (named) {
+			c->base.sa.load_stopped = true;
+		}
+		return false;
+	}
+
 	return true;
 }
 
@@ -1705,7 +1856,7 @@ config_include(toml_table_t* conftab, asql_config* c, const char* instance, int 
 			char* dirname = NULL;
 			status = config_str(curtab, name, &dirname);
 			if (status) {
-				if (! config_from_dir(c, instance, dirname, level + 1)) {
+				if (! config_from_dir(c, instance, dirname, level + 1, true)) {
 					free(dirname);
 					return false;
 				}
@@ -1726,11 +1877,12 @@ config_include(toml_table_t* conftab, asql_config* c, const char* instance, int 
 	return true;
 }
 
-// A file that can't be opened. A default file needn't exist, and one that can't be read is passed over, so that
-// a /etc/aerospike/astools.conf only root can read doesn't stop other users. A file that was named must be read:
-// it may set the cluster, the user or the Secret Agent's CA file.
+// Reports a config file that can't be opened, and returns whether aql goes on without it. A default file needn't
+// exist, and one that can't be read is passed over, so that a /etc/aerospike/astools.conf only root can read
+// doesn't stop other users. A file that was named must be read: it may set the cluster, the user or the Secret
+// Agent's CA file. That holds for a file an [include] names inside an include directory too.
 static bool
-config_unreadable(asql_config* c, const char* fname, conf_file_kind kind, int err)
+config_open_failed(asql_config* c, const char* fname, conf_file_kind kind, int err)
 {
 	switch (kind) {
 		case CONF_DEFAULT:
@@ -1745,6 +1897,7 @@ config_unreadable(asql_config* c, const char* fname, conf_file_kind kind, int er
 
 		default:
 			fprintf(stderr, "Error: cannot read config file %s: %s\n", fname, strerror(err));
+			c->base.sa.load_stopped = true;
 			return false;
 	}
 }
@@ -1755,10 +1908,16 @@ static bool
 config_from_file(asql_config* c, const char* instance, const char* fname, int level, conf_file_kind kind,
 		bool* agent_read)
 {
+	if (++s_files_opened > CONF_FILES_MAX) {
+		fprintf(stderr, "Error: more than %d config files, through includes\n", CONF_FILES_MAX);
+		c->base.sa.load_stopped = true;
+		return false;
+	}
+
 	FILE* fp = fopen(fname, "r");
 
 	if (! fp) {
-		return config_unreadable(c, fname, kind, errno);
+		return config_open_failed(c, fname, kind, errno);
 	}
 
 	char errbuf[ERR_BUF_SIZE] = {""};
@@ -1774,7 +1933,8 @@ config_from_file(asql_config* c, const char* instance, const char* fname, int le
 		c->base.sa.section_rejected = true;
 	}
 	else {
-		// Its own section is read. An included file's may not be, if an error comes first.
+		// This file's [secret-agent] section has been read. A file it includes may have one too, which an error
+		// before the include is processed leaves unread.
 		if (agent_read) {
 			*agent_read = ! toml_table_in(conftab, "include");
 		}
@@ -1822,6 +1982,8 @@ config_default(asql_config* c, const char* instance)
 	c->base.sa.cafile = NULL;
 	c->base.sa.cafile_opt = NULL;
 	c->base.sa.section_rejected = false;
+	c->base.sa.load_stopped = false;
+	c->base.sa.skipped = false;
 	c->base.sa.skipped_file = NULL;
 }
 
@@ -1878,16 +2040,24 @@ config_from_files(asql_config* c, const char* instance,
 	return true;
 }
 
+// An option's value, replacing in. Out of memory stops aql, rather than leave the option unset.
 static char*
 safe_strdup(char* in, char* val)
 {
+	char* copy = strdup(val);
+
+	if (copy == NULL) {
+		fprintf(stderr, "out of memory\n");
+		exit(255);
+	}
+
 	// The value it replaces may be a password.
 	password_free(in);
-	return strdup(val);
+	return copy;
 }
 
-// False unless the whole string is a decimal integer from min to max. atoi() read "abc" as 0, and wrapped a number
-// beyond an int around.
+// False unless the whole string is a decimal integer from min to max. Unlike atoi(), it refuses "abc" instead of
+// reading 0, and refuses a number beyond an int instead of wrapping it around.
 static bool
 parse_int(const char* str, long min, long max, int* val)
 {
@@ -1981,7 +2151,7 @@ sa_parse_port(const char* str, char** port)
 	char buf[24];
 	snprintf(buf, sizeof(buf), "%ld", val);
 	*port = strdup(buf);
-	return true;
+	return *port != NULL;
 }
 
 // The zone ("fe80::1%lo0") is checked by the resolver later; glibc's inet_pton rejects it.
@@ -2046,6 +2216,14 @@ sa_parse_address(const char* address, char** host, char** port)
 	}
 
 	*host = strndup(start, end - start);
+
+	// Out of memory refuses the address, rather than leave the default agent in effect.
+	if (*host == NULL) {
+		free(*port);
+		*port = NULL;
+		return false;
+	}
+
 	return true;
 }
 
@@ -2087,6 +2265,7 @@ sa_apply(asql_sa_config* sa, const char* address, const char* port)
 	return NULL;
 }
 
+// Out of memory stops aql: without the CA file, the password would go to the agent without TLS.
 static void
 sa_set_cafile(asql_sa_config* sa, const char* path, const char* opt)
 {
@@ -2094,6 +2273,11 @@ sa_set_cafile(asql_sa_config* sa, const char* path, const char* opt)
 	free(sa->cafile_opt);
 	sa->cafile = strdup(path);
 	sa->cafile_opt = strdup(opt);
+
+	if (sa->cafile == NULL || sa->cafile_opt == NULL) {
+		fprintf(stderr, "out of memory\n");
+		exit(255);
+	}
 }
 
 #if 0

@@ -50,7 +50,9 @@ INCLUDES = $(DIR_INCLUDE:%=-I%)
 # Not every distro's compiler turns these on by itself: EL's, Amazon Linux's and
 # Debian's don't. They apply to the libraries built here too, since they parse
 # what the server, the Secret Agent and the config files send. _FORTIFY_SOURCE
-# needs optimization. build_package.sh checks the binary for them.
+# needs optimization. build_package.sh checks the Linux builds for them. On macOS,
+# Apple clang already turns on _FORTIFY_SOURCE=2, stack protection and PIE, so
+# these only raise stack protection to strong.
 HARDENING_CFLAGS = -fstack-protector-strong -D_FORTIFY_SOURCE=2
 ifneq ($(OS),Darwin)
   HARDENING_LDFLAGS = -pie -Wl,-z,relro,-z,now

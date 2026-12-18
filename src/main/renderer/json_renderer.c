@@ -271,7 +271,7 @@ render_ok(const char* msg, void* self)
 static void
 render_nodeid(json* self)
 {
-	// The node follows the node's entries, if it has any.
+	// The {"node": ...} object follows the node's entries, so it needs a comma only if there are any.
 	if (self->entries > 0) {
 		fprintf(stdout, ",");
 	}

@@ -86,7 +86,12 @@ typedef struct asql_sa_config {
 	char* cafile;
 	char* cafile_opt;
 	bool section_rejected;
-	// The first file skipped in an include directory. It may have held this section.
+	// An error in an included source that stops aql even inside an include directory: an [include] that names a
+	// file or directory that can't be read, or too many config files.
+	bool load_stopped;
+	// A file in an include directory was skipped. It may have held this section, so secrets aren't fetched.
+	bool skipped;
+	// The first such file, for the message. NULL if out of memory.
 	char* skipped_file;
 } asql_sa_config;
 
@@ -110,7 +115,7 @@ typedef struct asql_base_config {
 	bool echo;
 	output_t outputmode;
 	bool outputtypes;
-	// Bytes of a blob that table and raw output show; 0 shows them all. JSON output shows every byte.
+	// Bytes of a blob, or of a vector's values, that table and raw output show; 0 shows them all. JSON output shows every byte.
 	int blob_limit;
 	int timeout_ms;
 	int socket_timeout_ms;
@@ -180,6 +185,9 @@ typedef struct asql_set_option_s {
 
 	const char* default_string;
 	int default_value;
+	// The values an INT setting takes.
+	int min;
+	int max;
 	map_enum_string* enum_map;
 	validate_fn validate;
 } asql_set_option;

@@ -5,7 +5,10 @@ import base64
 import itertools
 import os
 import shutil
+import socket
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 from unittest import mock
@@ -184,6 +187,105 @@ class ConfigFileTest(unittest.TestCase):
 
     # HOME.
 
+    @parameterized.expand([("file", "file", "missing.conf"), ("directory", "directory", "missing.d")])
+    def test_missing_include_inside_an_include_directory_stops(self, _, key, name):
+        """An [include] that can't be read stops aql, also in a file inside an include directory, which skipped the
+        file and went on to connect (TOOLS-4794)."""
+        missing = self.path(name)
+        directory = self.include_directory({"inner.conf": '[include]\n{} = "{}"\n'.format(key, missing)})
+        rc, out = self.run_aql(["--only-config-file", self.config('[include]\ndirectory = "{}"\n'.format(directory)),
+                                "-U", "admin", "-P", "literal"])
+
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn(missing, out)
+        self.assertNotIn("not asking", out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read any directory")
+    def test_unreadable_subdirectory_is_skipped(self):
+        """A directory found in an include directory, such as a root-only lost+found, is skipped, not fatal."""
+        directory = self.include_directory({})
+        sub = os.path.join(directory, "lost+found")
+        os.mkdir(sub, 0o000)
+        self.addCleanup(os.chmod, sub, 0o755)
+        rc, out = self.run_aql(["--only-config-file", self.config('[include]\ndirectory = "{}"\n'.format(directory))])
+
+        self.assertIn("Skipped config file {}".format(sub), out)
+        self.assertIn(CONNECT_FAILED, out)
+
+    def test_fifo_in_an_include_directory_refuses_secrets(self):
+        """A FIFO wasn't read and wasn't recorded, so secrets were fetched though it may have held agent settings
+        (TOOLS-4794)."""
+        directory = self.include_directory({})
+        path = os.path.join(directory, "agent.conf")
+        os.mkfifo(path)
+        rc, out, requests = self.run_with_include_directory(directory)
+
+        self.assertIn("Skipped config file {}: not a regular file\n".format(path), out)
+        self.assert_refused(path, rc, out, requests)
+
+    def test_socket_in_an_include_directory_refuses_secrets(self):
+        # A short directory: a socket path has a length limit.
+        directory = tempfile.mkdtemp(prefix="aql")
+        self.addCleanup(shutil.rmtree, directory)
+        path = os.path.join(directory, "s.conf")
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(path)
+        self.addCleanup(server.close)
+        rc, out, requests = self.run_with_include_directory(directory)
+
+        self.assertIn("Skipped config file {}: not a regular file\n".format(path), out)
+        self.assert_refused(path, rc, out, requests)
+
+    def test_link_to_dev_null_is_not_a_skip(self):
+        """Kubernetes turns a file off with a link to /dev/null."""
+        directory = self.include_directory({})
+        os.symlink("/dev/null", os.path.join(directory, "off.conf"))
+        rc, out, requests = self.run_with_include_directory(directory)
+
+        self.assertNotIn("Skipped", out)
+        self.assertEqual(len(requests), 1, out)
+
+    def test_directory_that_includes_itself_is_read_once(self):
+        """Each file included the directory again, so N files were read N + N^2 + N^3 + N^4 times (TOOLS-4794)."""
+        directory = tempfile.mkdtemp(dir=self.dir)
+
+        for i in range(16):
+            write(os.path.join(directory, "{}.conf".format(i)), '[include]\ndirectory = "{}"\n'.format(directory))
+
+        start = time.time()
+        rc, out = self.run_aql(["--only-config-file", self.config('[include]\ndirectory = "{}"\n'.format(directory))])
+
+        self.assertLess(time.time() - start, 20)
+        self.assertNotIn("Skipped", out)
+        self.assertIn(CONNECT_FAILED, out)
+
+    def test_too_many_config_files_stop(self):
+        """Includes multiply the files read, so a run stops past 1000 (TOOLS-4794)."""
+        directory = tempfile.mkdtemp(dir=self.dir)
+
+        for i in range(1001):
+            write(os.path.join(directory, "{}.conf".format(i)), "")
+
+        rc, out = self.run_aql(["--only-config-file", self.config('[include]\ndirectory = "{}"\n'.format(directory))])
+
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Error: more than 1000 config files, through includes\n", out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    def test_value_of_the_wrong_type_in_an_include_directory_keeps_the_old_one(self):
+        """config_str() cleared the password before it read the new value, so `password = 5` left it NULL, and aql
+        crashed in strcmp() (TOOLS-4794)."""
+        directory = self.include_directory({"bad.conf": "[cluster]\npassword = 5\n"})
+        config = self.config('[cluster]\nuser = "u"\n[include]\ndirectory = "{}"\n'.format(directory))
+        out = utils.run_aql(["--only-config-file", config] + UNREACHABLE, piped="pw\n", timeout=30,
+                            env=dict(os.environ, HOME=self.home))
+        text = out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+
+        self.assertGreaterEqual(out.returncode, 0, text)
+        self.assertIn("Skipped config file {}".format(os.path.join(directory, "bad.conf")), text)
+        self.assertIn(CONNECT_FAILED, text)
+
     def test_unset_home_reads_no_file_from_the_current_directory(self):
         """printf turns a NULL HOME into "(null)", which made the user file a path in the current directory."""
         cwd = tempfile.mkdtemp(dir=self.dir)
@@ -238,20 +340,106 @@ class ConfigFileTest(unittest.TestCase):
         """Each level recursed, until the stack ran out."""
         self.assert_parse_error("[aql]\nx = {}{}\n".format("[" * 100_000, close), "line 2: nested too deep")
 
-    def test_shallow_nesting_parses(self):
-        config = self.config("[aql]\nx = {}{}\n".format("[" * 50, "]" * 50))
+    @parameterized.expand([("shallow", 50), ("at_the_limit", 100)])
+    def test_shallow_nesting_parses(self, _, depth):
+        config = self.config("[aql]\nx = {}{}\n".format("[" * depth, "]" * depth))
         rc, out = self.run_aql(["--only-config-file", config])
 
         self.assertNotIn("Parse error", out)
         self.assertIn(CONNECT_FAILED, out)
 
-    def test_every_spelling_of_a_key_is_read(self):
-        """Keys match in any case, so all 256 spellings of "password" are one key to aql but 256 to TOML. The
-        loop over a section's keys counted in 8 bits, and went back to the first key forever."""
-        lines = ["[cluster]"]
+    def test_nesting_past_the_limit_is_a_parse_error(self):
+        self.assert_parse_error("[aql]\nx = {}{}\n".format("[" * 101, "]" * 101), "line 2: nested too deep")
 
-        for upper in itertools.product([False, True], repeat=len("password")):
-            lines.append('{} = "x"'.format("".join(c.upper() if u else c for c, u in zip("password", upper))))
+    def test_highest_port_is_taken(self):
+        self.assert_connects_to_its_host('[cluster]\nhost = "127.0.0.1"\nport = 65535\n', 65535)
+
+    def test_highest_port_is_taken_on_the_command_line(self):
+        out = utils.run_aql(["--no-config-file", "-h", "127.0.0.1", "-p", "65535", "-c", "show namespaces"], timeout=30)
+        text = out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+
+        self.assertNotIn("invalid value", text)
+        self.assertIn(CONNECT_FAILED, text)
+
+    # A file read whole, and nothing past a NUL (TOOLS-4794).
+
+    @parameterized.expand(
+        [
+            ("port", '[cluster]\nhost="a"\n\0[aql]\nport=70000\n[bad\n'),
+            ("secret_agent", '[cluster]\nhost="a"\n\0[secret-agent]\nsa-port = 1\n'),
+            ("include", '[cluster]\nhost="a"\n\0[include]\nfile = "/x"\n'),
+        ]
+    )
+    def test_nul_byte_is_refused(self, _, content):
+        """The parser stopped at the NUL, so the sections after it were passed over without an error."""
+        self.assert_parse_error(content, "file contains a NUL byte")
+
+    def test_endless_file_is_refused(self):
+        """A file was read to its end, so /dev/zero or an endless pipe ran aql out of memory."""
+        fifo = self.path("endless.conf")
+        os.mkfifo(fifo)
+        stop = threading.Event()
+
+        def stream():
+            try:
+                with open(fifo, "w") as f:
+                    while not stop.is_set():
+                        f.write("# " + "x" * 1000 + "\n")
+            except (BrokenPipeError, OSError):
+                pass
+
+        thread = threading.Thread(target=stream, daemon=True)
+        thread.start()
+        self.addCleanup(stop.set)
+
+        start = time.time()
+        rc, out = self.run_aql(["--only-config-file", fifo], timeout=30)
+
+        self.assertLess(time.time() - start, 30)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("file too large: 4194304 bytes or more", out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    def test_small_fifo_is_read(self):
+        """A config file can be a pipe, as --config-file <(gen) is."""
+        fifo = self.path("small.conf")
+        os.mkfifo(fifo)
+
+        def stream():
+            with open(fifo, "w") as f:
+                f.write('[cluster]\nhost = "127.0.0.1"\nport = 1\n')
+
+        threading.Thread(target=stream, daemon=True).start()
+        rc, out = self.run_aql(["--only-config-file", fifo], timeout=30)
+
+        self.assertNotIn("Parse error", out)
+        self.assertIn(CONNECT_FAILED, out)
+
+    @parameterized.expand(
+        [
+            ("cluster", "cluster", "password", '"x"'),
+            ("aql", "aql", "outputmode", '"table"'),
+            ("secret_agent", "secret-agent", "sa-address", '"127.0.0.1"'),
+            ("include", "include", "directory", None),
+        ]
+    )
+    def test_every_spelling_of_a_key_is_read(self, _, section, key, value):
+        """Keys match in any case, so 256 spellings of a key are one key to aql but 256 to TOML. The loop over each
+        section's keys counted in 8 bits, and went back to the first key forever. Only the first 8 letters change
+        case: a repeated spelling, as of a '-', is a duplicate key to TOML."""
+        if value is None:
+            value = '"{}"'.format(tempfile.mkdtemp(dir=self.dir))
+
+        letters = [i for i, c in enumerate(key) if c.isalpha()][:8]
+        lines = ["[{}]".format(section)]
+
+        for upper in itertools.product([False, True], repeat=8):
+            spelled = list(key)
+
+            for i, u in zip(letters, upper):
+                spelled[i] = spelled[i].upper() if u else spelled[i]
+
+            lines.append("{} = {}".format("".join(spelled), value))
 
         config = self.config("\n".join(lines) + "\n")
         rc, out = self.run_aql(["--only-config-file", config], timeout=10)
@@ -259,15 +447,15 @@ class ConfigFileTest(unittest.TestCase):
         self.assertNotIn("Parse error", out)
         self.assertIn(CONNECT_FAILED, out)
 
-    def assert_connects_to_its_host(self, content: str):
-        """The file parses, and aql tries the host and port its [cluster] section names: 127.0.0.1, port 1."""
+    def assert_connects_to_its_host(self, content: str, port: int = 1):
+        """The file parses, and aql tries the host and port its [cluster] section names: 127.0.0.1 and the port."""
         config = self.config(content)
         out = utils.run_aql(["--only-config-file", config, "-c", "show namespaces"], timeout=30,
                             env=dict(os.environ, HOME=self.home))
         text = out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
 
         self.assertNotIn("Parse error", text)
-        self.assertIn("Socket connect failed: 127.0.0.1:1", text)
+        self.assertIn("Socket connect failed: 127.0.0.1:{}".format(port), text)
 
     def test_unicode_escapes_in_a_string(self):
         self.assert_connects_to_its_host('[cluster]\nhost = "\\u0031\\u0032\\u0037.0.0.\\U00000031"\nport = 1\n')
@@ -296,14 +484,21 @@ class ConfigFileTest(unittest.TestCase):
             ("aql_outputtypes", "[aql]\noutputtypes = 1\n", "Invalid parameter value for `outputtypes` in `aql` section"),
             ("aql_blob_limit_negative", "[aql]\nblob-limit = -1\n", "Invalid parameter value for `blob-limit` in `aql` section"),
             ("aql_blob_limit_string", '[aql]\nblob-limit = "32"\n', "Invalid parameter value for `blob-limit` in `aql` section"),
-            # TOOLS-4761: a number beyond its option's range once wrapped around.
+            # TOOLS-4761: a number beyond its option's range once wrapped around. TOOLS-4794: the error gives the
+            # range, as the command line does.
             ("cluster_port_beyond_an_int", "[cluster]\nport = 4294967297\n",
-             "Invalid parameter value for `port` in `cluster` section."),
+             "Invalid parameter value for `port` in `cluster` section: expected an integer from 1 to 65535."),
             ("cluster_port_beyond_a_port", "[cluster]\nport = 65537\n",
-             "Invalid parameter value for `port` in `cluster` section."),
-            ("cluster_port_zero", "[cluster]\nport = 0\n", "Invalid parameter value for `port` in `cluster` section."),
+             "Invalid parameter value for `port` in `cluster` section: expected an integer from 1 to 65535."),
+            ("cluster_port_just_beyond_a_port", "[cluster]\nport = 65536\n",
+             "Invalid parameter value for `port` in `cluster` section: expected an integer from 1 to 65535."),
+            ("cluster_port_zero", "[cluster]\nport = 0\n",
+             "Invalid parameter value for `port` in `cluster` section: expected an integer from 1 to 65535."),
             ("aql_timeout_beyond_an_int", "[aql]\ntimeout = 2147483648\n",
-             "Invalid parameter value for `timeout` in `aql` section"),
+             "Invalid parameter value for `timeout` in `aql` section: expected an integer from 0 to 2147483647."),
+            # TOOLS-4794: the C client keeps a timeout in a uint32, so -1 would be a 49-day deadline.
+            ("aql_timeout_negative", "[aql]\ntimeout = -1\n",
+             "Invalid parameter value for `timeout` in `aql` section: expected an integer from 0 to 2147483647."),
             ("aql_socket_timeout_below_an_int", "[aql]\nsocket-timeout = -2147483649\n",
              "Invalid parameter value for `socket-timeout` in `aql` section"),
             ("aql_threadpoolsize_beyond_an_int", "[aql]\nthreadpoolsize = 4294967300\n",
@@ -330,9 +525,12 @@ class ConfigFileTest(unittest.TestCase):
             ("port_beyond_a_port", ["--port", "75536"], "--port", "75536", "1 to 65535"),
             ("port_zero", ["-p", "0"], "--port", "0", "1 to 65535"),
             ("port_trailing_text", ["-p", "3000x"], "--port", "3000x", "1 to 65535"),
-            ("timeout_text", ["-T", "slow"], "--timeout", "slow", "-2147483648 to 2147483647"),
-            ("timeout_beyond_an_int", ["--timeout", "2147483648"], "--timeout", "2147483648",
-             "-2147483648 to 2147483647"),
+            ("timeout_text", ["-T", "slow"], "--timeout", "slow", "0 to 2147483647"),
+            ("timeout_beyond_an_int", ["--timeout", "2147483648"], "--timeout", "2147483648", "0 to 2147483647"),
+            # TOOLS-4794: the C client keeps a timeout in a uint32, so -1 would be a 49-day deadline.
+            ("timeout_negative_short", ["-T", "-1"], "--timeout", "-1", "0 to 2147483647"),
+            ("timeout_negative_long", ["--timeout", "-1"], "--timeout", "-1", "0 to 2147483647"),
+            ("port_just_beyond_a_port", ["--port", "65536"], "--port", "65536", "1 to 65535"),
             ("socket_timeout_text", ["--socket-timeout", "abc"], "--socket-timeout", "abc",
              "-2147483648 to 2147483647"),
             ("socket_timeout_below_an_int", ["--socket-timeout", "-2147483649"], "--socket-timeout", "-2147483649",
@@ -448,3 +646,21 @@ class ConfigFileTest(unittest.TestCase):
             "                      every key they need, sa-ca-file above all.\n",
             out,
         )
+
+    @parameterized.expand([("short", "-C"), ("long", "--config-file")])
+    def test_no_config_file_with_a_config_file_is_refused(self, _, opt):
+        """--config-file was ignored (TOOLS-4794)."""
+        rc, out = self.run_aql(["-N", opt, self.config("")])
+
+        self.assertNotEqual(rc, 0)
+        self.assertIn("mutually exclusive", out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    def test_help_names_non_string_keys_by_their_text(self):
+        """A non-string key isn't named "as the raw mode prints it": a blob key has every byte (TOOLS-4794)."""
+        out = utils.run_aql(["--options"]).stdout.decode()
+
+        self.assertIn('text: "7" for the integer 7, and every byte of a blob\n', out)
+        self.assertIn("in hex, as BLOB(0001ABFF). A map with two keys of the\n", out)
+        self.assertNotIn("as the raw mode prints it", out)
+        self.assertIn("These forms don't change with -n.\n", out)

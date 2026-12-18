@@ -315,6 +315,9 @@ struct context_t {
 #define TOSTRING(x)  STRINGIFY(x)
 #define FLINE __FILE__ ":" TOSTRING(__LINE__)
 
+/* The largest file toml_parse_file() reads. A config file is a few kilobytes. */
+#define TOML_FILE_MAX (4 * 1024 * 1024)
+
 static tokentype_t next_token(context_t* ctx, int dotisspecial);
 
 /* error routines. All these functions longjmp to ctx->jmp */
@@ -768,10 +771,8 @@ static toml_table_t* create_table_in_array(context_t* ctx,
 static void parse_keyval(context_t* ctx, toml_table_t* tab);
 
 
-/* We are at '{ ... }'.
- * Parse the table.
- */
-/* Deeper nesting overflows the stack. */
+/* Each nested inline table or array recurses; this bounds the stack a config
+ * file can use. */
 #define MAX_NESTING 100
 
 static void parse_table_body(context_t* ctx, toml_table_t* tab);
@@ -799,6 +800,9 @@ static void parse_array(context_t* ctx, toml_array_t* arr)
     ctx->depth--;
 }
 
+/* We are at '{ ... }'.
+ * Parse the table.
+ */
 static void parse_table_body(context_t* ctx, toml_table_t* tab)
 {
     EAT_TOKEN(ctx, LBRACE);
@@ -1310,9 +1314,9 @@ toml_table_t* toml_parse_file(FILE* fp,
 			      char* errbuf,
 			      int errbufsz)
 {
-    int bufsz = 0;
+    size_t bufsz = 0;
     char* buf = 0;
-    int off = 0;
+    size_t off = 0;
 
     /* prime the buf[] */
     bufsz = 1000;
@@ -1321,21 +1325,31 @@ toml_table_t* toml_parse_file(FILE* fp,
         return 0;
     }
 
-    /* read from fp into buf */
+    /* read from fp into buf, growing it geometrically up to TOML_FILE_MAX: a
+     * file such as /dev/zero, or a pipe that never ends, is refused rather
+     * than read until memory runs out. */
     while (! feof(fp)) {
-	bufsz += 1000;
-	
-	/* Allocate 1 extra byte because we will tag on a NUL */
-	char* x = realloc(buf, bufsz + 1);
-	if (!x) {
-	    snprintf(errbuf, errbufsz, "out of memory");
-	    xfree(buf);
-	    return 0;
+	if (off == bufsz) {
+	    if (bufsz >= TOML_FILE_MAX) {
+		snprintf(errbuf, errbufsz, "file too large: %d bytes or more", TOML_FILE_MAX);
+		xfree(buf);
+		return 0;
+	    }
+
+	    bufsz = bufsz * 2 < TOML_FILE_MAX ? bufsz * 2 : TOML_FILE_MAX;
+
+	    /* Allocate 1 extra byte because we will tag on a NUL */
+	    char* x = realloc(buf, bufsz + 1);
+	    if (!x) {
+		snprintf(errbuf, errbufsz, "out of memory");
+		xfree(buf);
+		return 0;
+	    }
+	    buf = x;
 	}
-	buf = x;
 
 	errno = 0;
-	int n = fread(buf + off, 1, bufsz - off, fp);
+	size_t n = fread(buf + off, 1, bufsz - off, fp);
 	if (ferror(fp)) {
 	    snprintf(errbuf, errbufsz, "%s",
 		     errno ? strerror(errno) : "Error reading file");
@@ -1343,6 +1357,14 @@ toml_table_t* toml_parse_file(FILE* fp,
 	    return 0;
 	}
 	off += n;
+    }
+
+    /* toml_parse() stops at the first NUL, so whatever followed one, such as
+     * an [include] or [secret-agent] section, would be passed over silently. */
+    if (memchr(buf, 0, off)) {
+	snprintf(errbuf, errbufsz, "file contains a NUL byte");
+	xfree(buf);
+	return 0;
     }
 
     /* tag on a NUL to cap the string */

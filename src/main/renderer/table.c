@@ -53,6 +53,10 @@
 // Maximum number of columns.
 #define TABLE_COLS_MAX 64
 
+// The widest a column is padded to, the width a cell was cut to before 9.4.0. A longer cell prints whole and
+// overflows its row, rather than pad every row and border on the page to its width.
+#define TABLE_PAD_MAX 254
+
 /**
  * Represents a table column. The column contains
  * a value and the width (strlen of value). The value is the cell's own copy,
@@ -462,8 +466,10 @@ each_bin(const char* name, const as_val* val, void* udata)
 		cell->value = asql_val_str(val);
 		cell->width = cell->value ? (uint32_t)strlen(cell->value) : 0;
 
-		if (cell->width > self->cols[col].width) {
-			self->cols[col].width = cell->width;
+		uint32_t pad = cell->width < TABLE_PAD_MAX ? cell->width : TABLE_PAD_MAX;
+
+		if (pad > self->cols[col].width) {
+			self->cols[col].width = pad;
 		}
 	}
 

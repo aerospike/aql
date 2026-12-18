@@ -8,6 +8,7 @@ import os
 import pty
 import select
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -107,7 +108,14 @@ def at_terminal(test: unittest.TestCase, lines: list[bytes]) -> tuple[int, str, 
 
     # aql may not exit while its output waits to be read.
     read_until(b"\0", 1)
-    rc = proc.wait(timeout=30)
+
+    try:
+        rc = proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        test.fail("aql didn't exit; it printed:\n" + output.decode(errors="replace"))
+
     return rc, output.decode(errors="replace"), home
 
 
@@ -159,8 +167,9 @@ class ShowTest(unittest.TestCase):
 
     @parameterized.expand([("modules", "show modules"), ("indexes", "show indexes")])
     def test_an_empty_list_in_json(self, _, command):
-        """Nothing in this suite registers a module, and IndexQueryTest, which creates indexes, runs after this. With
-        nothing to list, the node is the list's only entry, with no comma before it (TOOLS-4761)."""
+        """BlobTest, which registers a module, and IndexQueryTest, which creates indexes, run after this, as pytest
+        runs classes in file order. With nothing to list, the node is the list's only entry, with no comma before it
+        (TOOLS-4761)."""
         entries, status = utils.json_documents(aql(command, ["-o", "json"]))[-1]
 
         self.assertEqual([list(entry) for entry in entries], [["node"]])
@@ -177,6 +186,8 @@ class TypedValueTest(unittest.TestCase):
             ("numeric", "NUMERIC(42)", 42),
             ("cast_as_int", "CAST('123' AS INT)", 123),
             ("float", "FLOAT('1.5')", 1.5),
+            # Too small for a normal double, which strtod() reports as ERANGE too, but a value all the same.
+            ("float_subnormal", "FLOAT('1e-310')", 1e-310),
             ("real", "REAL(2.5)", 2.5),
             ("bool", "BOOL(1)", True),
             ("cast_as_bool", "CAST(0 AS BOOL)", False),
@@ -199,12 +210,16 @@ class TypedValueTest(unittest.TestCase):
         out = aql("insert into test.typed (PK, v) values ('{}', {})".format(name, value))
 
         self.assertIn("OK, 1 record affected.", out)
-        self.assertEqual(stored("typed", name), {"v": expected})
+        # assertEqual alone takes 1 for True and 1.0 for 1, so the stored type is checked too.
+        record = stored("typed", name)
+        self.assertEqual(record, {"v": expected})
+        self.assertIs(type(record["v"]), type(expected))
 
     def test_insert_geojson(self):
         point = '{"type": "Point", "coordinates": [123.4, -56.7]}'
         self.assertIn("OK, 1 record affected.", aql("insert into test.typed (PK, v) values ('geo', GEOJSON('{}'))".format(point)))
 
+        self.assertIsInstance(stored("typed", "geo")["v"], aerospike.GeoJSON)
         self.assertEqual(json.loads(str(stored("typed", "geo")["v"])), json.loads(point))
 
     @parameterized.expand(
@@ -217,10 +232,13 @@ class TypedValueTest(unittest.TestCase):
             ("bool", "BOOL('maybe')", "Cannot cast"),
             ("empty_int", "INT('')", "Cannot cast"),
             ("cast_empty_as_int", "CAST('' AS INT)", "Cannot cast"),
-            # TOOLS-4762: a number beyond an int64 was stored as INT64_MAX or INT64_MIN.
+            # TOOLS-4762: a number beyond an int64 is refused, not clamped to INT64_MAX or INT64_MIN.
             ("int_beyond_int64", "INT('99999999999999999999')", "Cannot cast"),
             ("cast_below_int64_as_int", "CAST('-9223372036854775809' AS INT)", "Cannot cast"),
             ("empty_float", 'FLOAT("")', "Cannot cast"),
+            # TOOLS-4794: a number beyond a double is refused, not stored as an infinity.
+            ("float_beyond_double", "FLOAT('1e999')", "Cannot cast"),
+            ("cast_beyond_double_as_float", "CAST('-1e999' AS FLOAT)", "Cannot cast"),
             ("empty_bool", "BOOL('')", "Cannot cast"),
             ("unknown_type", "CAST('1' AS NOSUCH)", "Unsupported command format"),
             ("geojson", "GEOJSON('not json')", "Error: (160)"),
@@ -240,11 +258,20 @@ class TypedValueTest(unittest.TestCase):
         ]
     )
     def test_an_unquoted_integer_outside_an_int64_is_refused(self, name, value):
-        """strtoll() clamped it to INT64_MAX or INT64_MIN, which was stored (TOOLS-4762)."""
+        """Refused rather than clamped by strtoll() to INT64_MAX or INT64_MIN (TOOLS-4762)."""
         command = "insert into test.typed (PK, v) values ('unquoted-{}', {})".format(name, value)
         out = utils.run_aql(SERVER + ["-c", command], timeout=60)
 
         self.assertIn('Integer "{}" is outside the int64 range!'.format(value), out.stderr.decode())
+        self.assertIsNone(stored("typed", "unquoted-" + name))
+
+    @parameterized.expand([("beyond_double", "1" + "0" * 309 + ".0"), ("below_double", "-1" + "0" * 309 + ".0")])
+    def test_an_unquoted_float_outside_a_double_is_refused(self, name, value):
+        """Refused rather than stored by strtod() as an infinity (TOOLS-4794)."""
+        command = "insert into test.typed (PK, v) values ('unquoted-{}', {})".format(name, value)
+        out = utils.run_aql(SERVER + ["-c", command], timeout=60)
+
+        self.assertIn('Float "{}" is outside the double range!'.format(value), out.stderr.decode())
         self.assertIsNone(stored("typed", "unquoted-" + name))
 
     def test_an_unquoted_int64_is_stored(self):
@@ -255,7 +282,7 @@ class TypedValueTest(unittest.TestCase):
         self.assertEqual(stored("typed", "unquoted-min"), {"v": -(2**63)})
 
     def test_a_key_outside_an_int64_finds_no_record(self):
-        """The key was clamped to INT64_MAX, and found that record (TOOLS-4762)."""
+        """The key is refused, not clamped to INT64_MAX, so it can't find that record (TOOLS-4762)."""
         utils.as_client.put((NS, "typed", 2**63 - 1), {"v": "int64-max"})
         out = aql("select * from test.typed where pk = 99999999999999999999")
 
@@ -417,17 +444,58 @@ class SettingTest(unittest.TestCase):
             ("record_ttl", "1.5"),
             ("scan_records_per_second", "abc"),
             ("scan_records_per_second", "100 200"),
+            # The C client keeps these in a uint32, so a negative value would be a 49-day timeout, a TTL of over 136
+            # years or no rate limit (TOOLS-4794).
+            ("timeout", "-1"),
+            ("scan_records_per_second", "-1"),
+            ("record_ttl", "-4"),
+            ("record_ttl", "-100"),
         ]
     )
     def test_set_refuses_a_value_that_is_not_an_int(self, name, value):
-        """The setting keeps its value (TOOLS-4761)."""
+        """The setting keeps its value (TOOLS-4761), and the refusal says what it takes (TOOLS-4794)."""
         out = aql("set {0} 2500; set {0} {1}; get {0}".format(name, value))
 
+        self.assertIn('{}: invalid value "{}", expected an integer from '.format(name.upper(), value), out)
         self.assertIn("Unsupported command format", out)
         self.assertEqual(out.count("{} = 2500\n".format(name.upper())), 2, out)
 
+    def test_set_refusal_names_the_range(self):
+        out = aql("set timeout 100 200")
+        self.assertIn('TIMEOUT: invalid value "100 200", expected an integer from 0 to 2147483647\n', out)
+
+    @parameterized.expand([("socket_timeout", "-1"), ("record_ttl", "-2"), ("record_ttl", "-3")])
+    def test_set_takes_a_special_negative_value(self, name, value):
+        """-1 is SOCKET_TIMEOUT's client default; -2 keeps a record's TTL and -3 takes the client's default TTL."""
+        out = aql("set {0} {1}; get {0}".format(name, value))
+        self.assertEqual(out.count("{} = {}\n".format(name.upper(), value)), 2, out)
+
+    def test_record_ttl_minus_2_keeps_the_ttl(self):
+        aql("set record_ttl 1000; insert into test.settings (PK, a) values ('keep-ttl', 1); "
+            "set record_ttl -2; insert into test.settings (PK, a) values ('keep-ttl', 2)")
+        record = utils.as_client.get((NS, "settings", "keep-ttl"))
+
+        self.assertEqual(record[2], {"a": 2})
+        self.assertGreater(record[1]["ttl"], 900)
+        self.assertLessEqual(record[1]["ttl"], 1000)
+
+    @parameterized.expand([("single", "'/x"), ("mixed", "\"/x'"), ("lone", "'")])
+    def test_set_refuses_an_unclosed_quote(self, _, value):
+        """The value was stored with its quote, so LUA_USERPATH became '/x (TOOLS-4794). A file, one command a line:
+        -c's ';' splitter doesn't split inside an open quote."""
+        with tempfile.NamedTemporaryFile("w", suffix=".aql", delete=False) as f:
+            f.write("set lua_userpath /tmp/known\nset lua_userpath {}\nget lua_userpath\n".format(value))
+
+        self.addCleanup(os.remove, f.name)
+        out = utils.run_aql(SERVER + ["-f", f.name], timeout=60)
+        text = out.stdout.decode() + out.stderr.decode()
+
+        self.assertIn("Syntax error near token", text)
+        self.assertNotIn("LUA_USERPATH = {}".format(value), text)
+        self.assertIn("LUA_USERPATH = /tmp/known\n", text.split("get lua_userpath")[-1])
+
     def test_set_lua_userpath_refuses_a_path_too_long_for_the_client(self):
-        """The C client's Lua config holds 255 bytes, and cut a longer path short while GET showed it whole (TOOLS-4762).
+        """The C client's Lua config holds 255 bytes, so a longer path is refused rather than cut short (TOOLS-4762).
         The setting keeps its value."""
         longest = "/" + "d" * 254
         out = aql("set lua_userpath {0}; set lua_userpath {0}x; get lua_userpath".format(longest))
@@ -436,12 +504,14 @@ class SettingTest(unittest.TestCase):
         self.assertEqual(out.count("LUA_USERPATH = {}\n".format(longest)), 2, out)
 
     def test_reset_output_reaches_the_renderer(self):
-        """RESET OUTPUT once set the setting back to TABLE, but left the rows in the mode it reset (TOOLS-4762)."""
+        """RESET OUTPUT switches the renderer back to TABLE, not only the setting (TOOLS-4762)."""
         utils.as_client.put((NS, "settings", "reset-output"), {"a": 1})
         out = aql("set output json; reset output; select * from test.settings where pk = 'reset-output'")
 
         self.assertIn("1 row in set", out)
         self.assertNotIn('"Status"', out)
+        # Raw and mute output print no "Status" either: only a table has borders.
+        self.assertIn("+--", out)
 
     def test_set_takes_a_negative_int(self):
         out = aql("set record_ttl -1; get record_ttl")
@@ -543,11 +613,40 @@ class CommandFileTest(unittest.TestCase):
         missing = os.path.join(self.dir, "missing.aql")
         out = utils.run_aql(SERVER + ["-f", missing], timeout=60)
 
-        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(out.returncode, 255, out.stderr.decode())
         self.assertIn("Error: cannot open file {} : No such file or directory".format(missing), out.stderr.decode())
 
+    def test_file_option_with_a_directory(self):
+        """A read error isn't the end of the file: it exited 0 (TOOLS-4794)."""
+        out = utils.run_aql(SERVER + ["-f", self.dir], timeout=60)
+
+        self.assertEqual(out.returncode, 255, out.stderr.decode())
+        self.assertIn("Error: cannot read file {} : Is a directory".format(self.dir), out.stderr.decode())
+
+    def run_file(self, content: bytes, name: str) -> str:
+        path = os.path.join(self.dir, name)
+
+        with open(path, "wb") as f:
+            f.write(content)
+
+        out = utils.run_aql(SERVER + ["-f", path], timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr.decode())
+        return out.stdout.decode() + out.stderr.decode()
+
+    def test_last_line_without_a_newline(self):
+        """The last byte of every line was cut as its newline, so 2500 became 250 (TOOLS-4794)."""
+        self.assertIn("TIMEOUT = 2500\n", self.run_file(b"set timeout 2500\nget timeout", "last-line.aql"))
+
+    def test_crlf_lines(self):
+        """A CRLF line kept its '\\r', so the value was refused."""
+        self.assertIn("TIMEOUT = 100\n", self.run_file(b"set timeout 100\r\nget timeout\r\n", "crlf.aql"))
+
+    def test_carriage_return_inside_a_line_is_kept(self):
+        self.run_file(b"insert into test.files (PK, a) values ('cr', 'a\rb')\n", "cr.aql")
+        self.assertEqual(stored("files", "cr"), {"a": "a\rb"})
+
     def test_file_option_with_a_quote_in_the_name(self):
-        """-f once ran the file through a RUN command, whose quotes such a name broke."""
+        """-f opens the file itself rather than through a RUN command, whose quotes can't hold a quote in the name."""
         path = self.command_file("quoted", "it's")
         out = utils.run_aql(SERVER + ["-f", path], timeout=60)
 
@@ -572,7 +671,7 @@ class TableCellTest(unittest.TestCase):
         self.assertIn('| "{}" |'.format(self.LONG), out)
 
     def test_blob_at_blob_limit_0(self):
-        """BLOB_LIMIT 0 shows every byte, and the table now does too."""
+        """BLOB_LIMIT 0 shows every byte, in a table cell too."""
         out = aql("select b from test.cells where pk = 'k'", ["--blob-limit", "0"])
 
         self.assertIn("| BLOB({}) |".format(self.BYTES.hex().upper()), out)
@@ -590,6 +689,26 @@ class TableCellTest(unittest.TestCase):
         self.assertIn("1 row in set", text)
 
 
+class WideCellTest(unittest.TestCase):
+    """A column is padded to at most 254 characters, as wide as a cell was cut to before 9.4.0. A longer cell prints
+    whole and overflows its row, rather than pad every row and border to its width (TOOLS-4794)."""
+
+    @classmethod
+    def setUpClass(cls):
+        # Its own set: a second record in test.cells would change TableCellTest's row counts.
+        utils.as_client.put((NS, "widecells", "long"), {"s": "x" * 1000})
+        utils.as_client.put((NS, "widecells", "short"), {"s": "y"})
+
+    def test_short_rows_keep_their_width(self):
+        out = aql("select s from test.widecells")
+        lines = out.splitlines()
+
+        self.assertIn('| "{}" |'.format("x" * 1000), out)
+        self.assertIn('| ' + '"y"'.ljust(254) + ' |', lines)
+        self.assertIn('+' + '-' * 256 + '+', lines)
+        self.assertFalse(any(line.startswith("+") and len(line) > 258 for line in lines), out)
+
+
 class OutputModeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -597,7 +716,8 @@ class OutputModeTest(unittest.TestCase):
 
     @parameterized.expand([("short", "-n"), ("long", "--outputtypes")])
     def test_option_without_types(self, _, opt):
-        """The option takes no argument, so the -c after it is still the command (TOOLS-4761)."""
+        """The option takes no argument, so the -c after it is still the command (TOOLS-4761). The long option
+        ignores a value given with =."""
         out = utils.run_aql(SERVER + [opt, "-c", "select * from test.output where pk = 'r1'"], timeout=60,
                             stdin=subprocess.DEVNULL)
         text = out.stdout.decode()
@@ -605,6 +725,30 @@ class OutputModeTest(unittest.TestCase):
         self.assertIn("[1, 2]", text)
         self.assertNotIn("LIST(", text)
         self.assertIn("1 row in set", text)
+
+    @parameterized.expand([("false", "false"), ("true", "true"), ("bogus", "bogus")])
+    def test_long_option_ignores_a_value(self, _, value):
+        """9.3 required a value and turned types off for any; 9.4.0 refused one (TOOLS-4794)."""
+        out = utils.run_aql(SERVER + ["--outputtypes=" + value, "-c", "select * from test.output where pk = 'r1'"],
+                            timeout=60, stdin=subprocess.DEVNULL)
+
+        self.assertEqual(out.returncode, 0, out.stderr.decode())
+        self.assertIn("[1, 2]", out.stdout.decode())
+        self.assertNotIn("LIST(", out.stdout.decode())
+        self.assertEqual(out.stderr.decode().count("--outputtypes takes no value; types are off\n"), 1)
+
+    @parameterized.expand([("bare_short", ["-n"]), ("bare_long", ["--outputtypes"])])
+    def test_option_without_a_value_gives_no_note(self, _, opts):
+        out = utils.run_aql(SERVER + opts + ["-c", "select * from test.output where pk = 'r1'"], timeout=60)
+        self.assertNotIn("takes no value", out.stderr.decode())
+
+    @parameterized.expand([("command", ["-nc"], "table"), ("output", ["-no", "json", "-c"], "json")])
+    def test_short_option_in_a_cluster(self, _, opts, mode):
+        out = utils.run_aql(SERVER + opts + ["select * from test.output where pk = 'r1'"], timeout=60)
+        text = out.stdout.decode()
+
+        self.assertEqual(out.returncode, 0, out.stderr.decode())
+        self.assertIn('"Status"' if mode == "json" else "1 row in set", text)
 
     def test_mute_hides_rows(self):
         out = aql("select * from test.output where pk = 'r1'; insert into test.output (PK, a) values ('m1', 2)",
@@ -696,6 +840,8 @@ class BlobTest(unittest.TestCase):
                 "big": BIG,
                 "l": [bytes.fromhex("CAFE"), 1, b""],
                 "m": {bytes.fromhex("07"): "seven", "k": bytes.fromhex("BEEF")},
+                # Key-ordered, so the empty blob is not the map's last entry.
+                "me": aerospike.KeyOrderedDict({"a": b"", "b": 1}),
             },
         )
         utils.as_client.put((NS, "blobkey", bytearray(b"\x01\x02")), {"a": 1}, policy={"key": aerospike.POLICY_KEY_SEND})
@@ -734,11 +880,12 @@ class BlobTest(unittest.TestCase):
     def test_in_a_list_and_a_map(self):
         """The C client printed nested blobs as unquoted spaced hex, and an empty one as <NULL> in a list. In a
         map, it stopped at an empty blob."""
-        out = self.raw("select l, m from test.blobs where pk = 'r'")
+        out = self.raw("select l, m, me from test.blobs where pk = 'r'")
 
         self.assertIn("l: LIST('[BLOB(CAFE), 1, BLOB()]')\n", out)
         self.assertIn('"k":BLOB(BEEF)', out)
         self.assertIn('BLOB(07):"seven"', out)
+        self.assertIn('"a":BLOB(), "b":1', out)
 
     def test_cut_short(self):
         out = self.raw("set blob_limit 4; select b, big, l from test.blobs where pk = 'r'")
@@ -778,7 +925,7 @@ class BlobTest(unittest.TestCase):
     def test_blob_limit_option_refuses(self, _, value):
         out = utils.run_aql(SERVER + ["--blob-limit=" + value, "-c", "get blob_limit"], timeout=60)
 
-        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(out.returncode, 255, out.stderr.decode())
         self.assertIn('--blob-limit: invalid value "{}", expected an integer from 0 to 2147483647'.format(value),
                       out.stderr.decode())
 
@@ -816,6 +963,7 @@ class BlobTest(unittest.TestCase):
         self.assertEqual(row["empty"], {"$blob": ""})
         self.assertEqual(row["l"], [{"$blob": b64(bytes.fromhex("CAFE"))}, 1, {"$blob": ""}])
         self.assertEqual(row["m"], {"BLOB(07)": "seven", "k": {"$blob": b64(bytes.fromhex("BEEF"))}})
+        self.assertEqual(row["me"], {"a": {"$blob": ""}, "b": 1})
 
     def test_json_shows_every_byte(self):
         self.assertEqual(self.json_record("r", ["--blob-limit", "4"])["big"], {"$blob": b64(BIG)})
@@ -838,13 +986,28 @@ class BlobTest(unittest.TestCase):
     def test_vector_that_does_not_decode(self):
         """Bytes of the vector type that aren't a vector show by their size, and as a blob in JSON (TOOLS-4764).
         Database 8.2.0 and earlier store such bytes without checking them; a server that refuses them skips."""
-        aql("execute blobs.typed('badvec', '0102', 16) on test.blobs where pk = 'typed'")
+        out = aql("execute blobs.typed('badvec', '0102', 16) on test.blobs where pk = 'typed'")
 
         if "badvec" not in stored("blobs", "typed"):
+            # Only a server that checks vectors may refuse them: anywhere else, the UDF failed.
+            self.assertGreater(utils.server_version(), (8, 2, 0), out)
             self.skipTest("the server refuses malformed vectors")
 
         self.assertIn("badvec: VECTOR(2 B)\n", self.raw("select badvec from test.blobs where pk = 'typed'"))
         self.assertEqual(self.json_record("typed")["badvec"], {"$blob": b64(b"\x01\x02"), "type": "vector"})
+
+
+    def test_vector_with_a_nan_is_a_blob_in_json(self):
+        """JSON can't hold a NaN, which was left out of the values, shifting the rest (TOOLS-4794). Such a vector is
+        a blob of type "vector" in JSON."""
+        data = struct.pack("<BBI", 1, 0x03, 4) + struct.pack("<4f", 1.0, float("nan"), 3.0, 4.0)
+        out = aql("execute blobs.typed('nanvec', '{}', 16) on test.blobs where pk = 'typed'".format(data.hex().upper()))
+
+        if "nanvec" not in stored("blobs", "typed"):
+            self.assertGreater(utils.server_version(), (8, 2, 0), out)
+            self.skipTest("the server refuses a vector with a NaN")
+
+        self.assertEqual(self.json_record("typed")["nanvec"], {"$blob": b64(data), "type": "vector"})
 
 
 class InteractiveTest(unittest.TestCase):
@@ -863,6 +1026,63 @@ class InteractiveTest(unittest.TestCase):
 
         self.assertIn("show namespaces", history)
         self.assertIn("get output", history)
+
+    def run_at_prompt(self, cwd: str, env: dict) -> subprocess.CompletedProcess:
+        """aql at its prompt, reading commands from a pipe, which reads and writes the history."""
+        return utils.run_aql(SERVER, piped="show namespaces\n", cwd=cwd, env=env, timeout=60)
+
+    def test_no_history_without_home(self):
+        """Without HOME, the history path was "(null)/.aql_history", in the current directory (TOOLS-4752)."""
+        cwd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cwd)
+        os.mkdir(os.path.join(cwd, "(null)"))
+        env = {k: v for k, v in os.environ.items() if k != "HOME"}
+
+        out = self.run_at_prompt(cwd, env)
+
+        self.assertEqual(out.returncode, 0, out.stderr.decode())
+        self.assertEqual(os.listdir(cwd), ["(null)"])
+        self.assertEqual(os.listdir(os.path.join(cwd, "(null)")), [])
+
+    def test_history_under_a_long_home(self):
+        """A long HOME was cut short, and the history written beside it (TOOLS-4752)."""
+        parent = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, parent)
+        home = os.path.join(parent, "h" * 150)
+        os.mkdir(home)
+
+        out = self.run_at_prompt(parent, dict(os.environ, HOME=home))
+
+        self.assertEqual(out.returncode, 0, out.stderr.decode())
+        self.assertEqual(os.listdir(home), [".aql_history"])
+        self.assertEqual(os.listdir(parent), ["h" * 150])
+
+        with open(os.path.join(home, ".aql_history")) as f:
+            self.assertIn("show", f.read())
+
+    def test_command_runs_leave_the_history_alone(self):
+        """-c and -f runs read, truncated and rewrote the history, so runs that overlapped could shorten it
+        (TOOLS-4794)."""
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        history = os.path.join(home, ".aql_history")
+
+        with open(history, "w") as f:
+            f.write("".join("command {}\n".format(i) for i in range(10)))
+
+        os.utime(history, (1_000_000_000, 1_000_000_000))
+        before = os.stat(history)
+        commands = os.path.join(home, "commands.aql")
+
+        with open(commands, "w") as f:
+            f.write("show namespaces\n")
+
+        env = dict(os.environ, HOME=home)
+        utils.run_aql(SERVER + ["-c", "show namespaces"], env=env, timeout=60)
+        utils.run_aql(SERVER + ["-f", commands], env=env, timeout=60)
+
+        after = os.stat(history)
+        self.assertEqual((after.st_size, after.st_mtime), (before.st_size, before.st_mtime))
 
 
 class ConfigFileOptionTest(unittest.TestCase):
@@ -901,18 +1121,37 @@ class ConfigFileOptionTest(unittest.TestCase):
         """An instance reads [cluster_<instance>], and [aql_<instance>] in place of [aql]."""
         out = self.run_with(
             '[cluster]\nhost = "192.0.2.1"\n[cluster_x]\nhost = "{}"\nport = {}\n'
-            '[aql]\ntimeout = 2500\n[aql_x]\ntimeout = 777\noutputmode = "mute"\n'.format(utils.SERVER_IP, utils.PORT),
+            '[aql]\ntimeout = 2500\nsocket-timeout = 3000\n[aql_x]\ntimeout = 777\noutputmode = "mute"\n'.format(
+                utils.SERVER_IP, utils.PORT),
             ["--instance", "x"],
         )
 
         self.assertIn("TIMEOUT = 777\n", out)
         self.assertIn("OUTPUT = MUTE\n", out)
+        # [aql] is replaced whole, so its socket-timeout is not read.
+        self.assertIn("SOCKET_TIMEOUT = -1\n", out)
+
+    def test_too_long_udfuser_in_an_include_directory_is_not_applied(self):
+        """The path was stored before it was checked, so a skipped include-directory file left it in effect
+        (TOOLS-4794)."""
+        include = tempfile.mkdtemp(dir=self.dir)
+
+        with open(os.path.join(include, "long.conf"), "w") as f:
+            f.write('[aql]\nudfuser = "/{}"\n'.format("d" * 255))
+
+        out = self.run_with('[cluster]\nhost = "{}"\nport = {}\n[aql]\nudfuser = "/tmp/udfs"\n[include]\ndirectory = "{}"\n'
+                            .format(utils.SERVER_IP, utils.PORT, include))
+
+        self.assertIn("Skipped config file {}".format(os.path.join(include, "long.conf")), out)
+        self.assertIn("LUA_USERPATH = /tmp/udfs\n", out)
 
     def test_port_beyond_an_int_is_refused(self):
-        """2^32 + 10000 once wrapped around to the server's port 10000 (TOOLS-4761)."""
+        """2^32 + 10000 once wrapped around to the server's port 10000 (TOOLS-4761). The error gives the range, as
+        the command line does (TOOLS-4794)."""
         out = self.run_with('[cluster]\nhost = "{}"\nport = {}\n'.format(utils.SERVER_IP, 2**32 + utils.PORT))
 
-        self.assertIn("Invalid parameter value for `port` in `cluster` section.", out)
+        self.assertIn("Invalid parameter value for `port` in `cluster` section: expected an integer from 1 to 65535.",
+                      out)
         self.assertNotIn("TIMEOUT = ", out)
 
 
@@ -920,10 +1159,11 @@ class CommandLineOptionTest(unittest.TestCase):
     """The numbers given on the command line, shown with GET against a server."""
 
     def test_number_options(self):
-        out = aql("get timeout; get socket_timeout", ["-T", "2500", "--socket-timeout", "-1", "-z", "4"])
+        # -2, not -1, which is SOCKET_TIMEOUT's default and would pass if the option weren't applied.
+        out = aql("get timeout; get socket_timeout", ["-T", "2500", "--socket-timeout", "-2", "-z", "4"])
 
         self.assertIn("TIMEOUT = 2500\n", out)
-        self.assertIn("SOCKET_TIMEOUT = -1\n", out)
+        self.assertIn("SOCKET_TIMEOUT = -2\n", out)
 
     def test_port_beyond_a_port_is_refused(self):
         """65536 + 10000 once wrapped around in the C client's 16-bit port, to the server's port 10000 (TOOLS-4762)."""
@@ -931,6 +1171,6 @@ class CommandLineOptionTest(unittest.TestCase):
         out = utils.run_aql(["--no-config-file", "-h", utils.SERVER_IP, "-p", port, "-c", "show namespaces"], timeout=60)
         text = out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
 
-        self.assertNotEqual(out.returncode, 0, text)
+        self.assertEqual(out.returncode, 255, text)
         self.assertIn('--port: invalid value "{}", expected an integer from 1 to 65535\n'.format(port), text)
         self.assertNotIn('"test"', text)

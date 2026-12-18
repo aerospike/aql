@@ -4,10 +4,13 @@ import tempfile
 import unittest
 
 import aerospike
+from parameterized import parameterized
 
 import utils
-from secret_agent_server_test import SERVER_IMAGE, SERVER_TAG, admin_client, feature_key, pid_alive, put_once_permitted
+from secret_agent_server_test import admin_client, feature_key, pid_alive, put_once_permitted
 from secret_agent_test import closed_port, make_ca, make_leaf, write
+# Database 8.2.1, which allows TLS 1.3: the suite tests TLS 1.3 under FIPS mode too.
+from tls_test import EE_IMAGE
 
 # The release workflow builds and install-tests the el9 package in this image. Its openssl-libs is 3.2.2, and
 # installing aql's package must leave it there: the package accepts any OpenSSL 3.
@@ -24,6 +27,7 @@ PASSWORD = "fips-pw-5Rt8"
 SELECT_SEED = "SELECT * FROM test.fips WHERE PK = 'seed'"
 SEED_ROW = '| "seed" | 7 |'
 NON_FIPS_CIPHER = "ECDHE-RSA-CHACHA20-POLY1305"
+NON_FIPS_TLS13_SUITE = "TLS_CHACHA20_POLY1305_SHA256"
 
 SERVER_CONF = """security {{
 }}
@@ -44,6 +48,7 @@ logging {{
 
 network {{
 	tls {tls_name} {{
+		protocols TLSv1.2,+TLSv1.3
 		cert-file /opt/work/server.pem
 		key-file /opt/work/server-key.pem
 		ca-file /opt/work/ca.pem
@@ -185,12 +190,13 @@ class FipsTest(unittest.TestCase):
             os.path.join(cls.dir, "aerospike.conf"),
             SERVER_CONF.format(port=port, tls_port=TLS_PORT, tls_name=TLS_NAME),
         )
+        # containers.create doesn't pull.
         try:
-            docker.images.get("{}:{}".format(SERVER_IMAGE, SERVER_TAG))
+            docker.images.get(EE_IMAGE)
         except Exception:
-            docker.images.pull(SERVER_IMAGE, tag=SERVER_TAG)
+            docker.images.pull(EE_IMAGE)
         server = docker.containers.create(
-            "{}:{}".format(SERVER_IMAGE, SERVER_TAG),
+            EE_IMAGE,
             command="/usr/bin/asd --foreground --config-file /opt/work/aerospike.conf",
             name="aql-fips-server-{}".format(os.getpid()),
             ports={"{}/tcp".format(port): ("127.0.0.1", port)},
@@ -284,8 +290,32 @@ class FipsTest(unittest.TestCase):
         self.assertRegex(out, r"libssl\.so\.3 => /(usr/)?lib64/libssl\.so\.3")
         self.assertRegex(out, r"libcrypto\.so\.3 => /(usr/)?lib64/libcrypto\.so\.3")
 
-    def test_pki_login_over_tls(self):
-        rc, out = self.aql("--auth PKI")
+    @parameterized.expand([("tls12", "TLSv1.2"), ("tls13", "TLSv1.3")])
+    def test_pki_login_over_tls(self, _, protocols):
+        rc, out = self.aql("--auth PKI --tls-protocols " + protocols)
+
+        self.assertEqual(rc, 0, out)
+        self.assertIn(SEED_ROW, out)
+
+    def test_pki_login_with_a_user(self):
+        """PKI sends no user or password. With a user, aql gave the C client 8.0.0 an empty password, which it
+        refuses, so the login couldn't connect (TOOLS-4794)."""
+        rc, out = self.aql("--auth PKI -U " + PKI_USER)
+
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Enter Password", out)
+        self.assertIn(SEED_ROW, out)
+
+    def test_tls13_refuses_a_suite_fips_does_not_approve(self):
+        rc, out = self.aql("--auth PKI --tls-protocols TLSv1.3 --tls-cipher-suite " + NON_FIPS_TLS13_SUITE)
+
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("no usable TLS 1.3 cipher suite", out)
+
+    def test_the_same_tls13_suite_connects_without_fips_mode(self):
+        """Guards the refusal above: the server itself accepts the suite. A list of only TLS 1.3 suites needs
+        --tls-protocols TLSv1.3, or it's refused for naming no TLS 1.2 cipher."""
+        rc, out = self.aql("--auth PKI --tls-protocols TLSv1.3 --tls-cipher-suite " + NON_FIPS_TLS13_SUITE, fips=False)
 
         self.assertEqual(rc, 0, out)
         self.assertIn(SEED_ROW, out)
