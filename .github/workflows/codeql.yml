@@ -80,6 +80,16 @@ jobs:
     - name: Download C Client Deps
       run: |
         sudo apt-get install libc6-dev libssl-dev autoconf automake libtool g++ zlib1g-dev ncurses-dev liblua5.1-dev
+    # The cache keys name the submodule commits, so a submodule bump misses the
+    # cache and make rebuilds the module instead of linking a stale build.
+    - name: Get submodule commits
+      id: submodules
+      working-directory: ${{ steps.working-dir.outputs.value }}
+      run: |
+        c_client=$(git rev-parse HEAD:modules/c-client)
+        jansson=$(git rev-parse HEAD:modules/jansson)
+        echo "c_client=$c_client" >> "$GITHUB_OUTPUT"
+        echo "jansson=$jansson" >> "$GITHUB_OUTPUT"
     - name: Cache C Client
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       env:
@@ -87,7 +97,7 @@ jobs:
       with:
         path: |
           ${{ steps.working-dir.outputs.value }}/modules/c-client/target
-        key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ hashFiles('modules/c-client') }}
+        key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ steps.submodules.outputs.c_client }}
     - name: Cache Jansson
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       env:
@@ -95,7 +105,7 @@ jobs:
       with:
         path: |
           ${{ steps.working-dir.outputs.value }}/modules/jansson/src
-        key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ hashFiles('modules/jansson') }}
+        key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ steps.submodules.outputs.jansson }}
     - name: Build aql
       working-directory: ${{ steps.working-dir.outputs.value }}
       run: |
