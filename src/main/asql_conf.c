@@ -132,6 +132,7 @@ static struct option options[] =
 	// ignores it.
 	{"outputtypes", optional_argument, 0, 'n'},
 	{"blob-limit", required_argument, 0, 1020},
+	{"fail-on-skipped", no_argument, 0, 1021},
 	{"timeout", required_argument, 0, 'T'},
 	{"socket-timeout", required_argument, 0, 1013},
 	{"udfuser", required_argument, 0, 'u'},
@@ -366,6 +367,10 @@ print_config_file_option()
                     "                      JSON output always shows every byte.\n"
                     "                      Default: 32 at a terminal, otherwise 0. A pseudo-terminal,\n"
                     "                      as under ssh -t or docker exec -t, is a terminal.\n");
+	fprintf(stdout, " --fail-on-skipped    Stop, before a password is read or aql connects, when a\n"
+                    "                      file in an include directory was skipped because it\n"
+                    "                      couldn't be read or parsed. Takes no value. In a config\n"
+                    "                      file: fail-on-skipped = true, in [aql]. Default: false\n");
 	fprintf(stdout, " -T, --timeout=ms     Set the timeout (ms) for commands. Default: 1000\n");
 	fprintf(stdout, " --socket-timeout=ms  Set the socket idle timeout (ms) for commands.\n");
 	fprintf(stdout, "                      Default: same as C client\n");
@@ -437,7 +442,10 @@ print_config_help(int argc, char* argv[])
 	fprintf(stdout, "opened, or aql stops. That holds wherever the [include] is, in a default\n");
 	fprintf(stdout, "configuration file too. A file or subdirectory in an include directory that\n");
 	fprintf(stdout, "can't be read or parsed is skipped, and then 'secrets:' passwords are\n");
-	fprintf(stdout, "refused: it may have held the [secret-agent] section.\n");
+	fprintf(stdout, "refused: it may have held the [secret-agent] section. aql goes on without a\n");
+	fprintf(stdout, "skipped file's settings: TLS settings in it are lost, and aql connects without\n");
+	fprintf(stdout, "TLS. Name such a file with [include] file, which must load, or set\n");
+	fprintf(stdout, "fail-on-skipped.\n");
 	fprintf(stdout, "\n\n");
 }
 
@@ -721,6 +729,10 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 				}
 				break;
 
+			case 1021:
+				base->fail_on_skipped = true;
+				break;
+
 			case 'u':
 				if (! lua_userpath_fits(optarg)) {
 					fprintf(stderr, "--udfuser: path is longer than %d bytes\n", AS_CONFIG_PATH_MAX_LEN);
@@ -779,6 +791,13 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 
 	if (ca_file) {
 		sa_set_cafile(&base->sa, ca_file, ca_option);
+	}
+
+	// Before a password is read or asked for, a Secret Agent is asked, or aql connects. A skipped file may have
+	// held the TLS settings, and aql would connect without them. The "Skipped config file" lines name each one.
+	if (base->files_skipped && base->fail_on_skipped) {
+		fprintf(stderr, "Error: a config file was skipped, and fail-on-skipped is set\n");
+		return false;
 	}
 
 	switch (base->outputmode) {
@@ -1354,6 +1373,9 @@ config_aql(toml_table_t* conftab, asql_config* c, const char* instance, char err
 		} else if (! strcasecmp("outputtypes", name)) {
 			status = config_bool(curtab, name, &c->base.outputtypes);
 
+		} else if (! strcasecmp("fail-on-skipped", name)) {
+			status = config_bool(curtab, name, &c->base.fail_on_skipped);
+
 		} else if (! strcasecmp("blob-limit", name)) {
 			status = config_int(curtab, name, &c->base.blob_limit, 0, INT_MAX, aql, errbuf);
 
@@ -1662,6 +1684,8 @@ config_skipped(asql_config* c, const char* path, const char* reason, bool agent_
 	else {
 		fprintf(stderr, "Skipped config file %s\n", path);
 	}
+
+	c->base.files_skipped = true;
 
 	// The flag, not the copy of the path, refuses secrets, so it holds when strdup() fails.
 	if (! agent_read) {

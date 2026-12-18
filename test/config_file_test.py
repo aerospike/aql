@@ -197,6 +197,149 @@ class ConfigFileTest(unittest.TestCase):
             out,
         )
 
+    # --fail-on-skipped (TOOLS-4794).
+
+    SKIP_HALTED = "Error: a config file was skipped, and fail-on-skipped is set\n"
+
+    def directory_with_a_bad_file(self) -> tuple[str, str]:
+        """An include directory with a file that doesn't parse, which is skipped."""
+        directory = self.include_directory({"tls.conf": "[cluster]\ntls-enable = true\n[no\n"})
+        return directory, os.path.join(directory, "tls.conf")
+
+    def assert_halted(self, rc: int, out: str, requests: list | None = None):
+        self.assertEqual(rc, 255, out)
+        self.assertIn(self.SKIP_HALTED, out)
+        self.assertNotIn(CONNECT_FAILED, out)
+        self.assertNotIn("not asking the secret agent", out)
+
+        if requests is not None:
+            self.assertEqual(requests, [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read any file")
+    def test_fail_on_skipped_stops_on_an_unreadable_file(self):
+        """Before the Secret Agent is asked, and before aql connects."""
+        directory = self.include_directory({})
+        path = os.path.join(directory, "tls.conf")
+        write(path, "[cluster]\ntls-enable = true\n", mode=0o000)
+        rc, out, requests = self.run_with_include_directory(directory, SECRET_PASSWORD + ["--fail-on-skipped"])
+
+        self.assertIn("Skipped config file {}: Permission denied\n".format(path), out)
+        self.assert_halted(rc, out, requests)
+
+    def test_fail_on_skipped_stops_on_a_file_that_does_not_parse(self):
+        directory, path = self.directory_with_a_bad_file()
+        rc, out, requests = self.run_with_include_directory(directory, SECRET_PASSWORD + ["--fail-on-skipped"])
+
+        self.assertIn("Skipped config file {}\n".format(path), out)
+        self.assert_halted(rc, out, requests)
+
+    def test_fail_on_skipped_stops_on_a_bad_value(self):
+        directory = self.include_directory({"tls.conf": "[cluster]\nport = 4333\ntls-name = 5\n"})
+        config = self.config('[include]\ndirectory = "{}"\n'.format(directory))
+        rc, out = self.run_aql(["--only-config-file", config, "--fail-on-skipped"])
+
+        self.assert_halted(rc, out)
+
+    def test_fail_on_skipped_in_a_default_file(self):
+        directory, _ = self.directory_with_a_bad_file()
+        home = self.home_with_default_file(
+            '[aql]\nfail-on-skipped = true\n[include]\ndirectory = "{}"\n'.format(directory))
+        rc, out = self.run_aql([], home=home)
+
+        self.assert_halted(rc, out)
+
+    @parameterized.expand(
+        [
+            ("unset", ""),
+            ("false", "[aql]\nfail-on-skipped = false\n"),
+        ]
+    )
+    def test_without_fail_on_skipped_a_skip_goes_on(self, _, aql_section):
+        directory, path = self.directory_with_a_bad_file()
+        config = self.config('{}[include]\ndirectory = "{}"\n'.format(aql_section, directory))
+        rc, out = self.run_aql(["--only-config-file", config])
+
+        self.assertIn("Skipped config file {}\n".format(path), out)
+        self.assertNotIn(self.SKIP_HALTED, out)
+        self.assertIn(CONNECT_FAILED, out)
+
+    def test_last_file_read_sets_fail_on_skipped(self):
+        """~/.aerospike/astools.conf, read after /etc/aerospike/astools.conf, can turn it off, as -C can here."""
+        directory, _ = self.directory_with_a_bad_file()
+        home = self.home_with_default_file(
+            '[aql]\nfail-on-skipped = true\n[include]\ndirectory = "{}"\n'.format(directory))
+        config = self.config("[aql]\nfail-on-skipped = false\n")
+        rc, out = self.run_aql(["--config-file", config], home=home)
+
+        self.assertNotIn(self.SKIP_HALTED, out)
+        self.assertIn(CONNECT_FAILED, out)
+
+    def test_fail_on_skipped_without_a_skip_changes_nothing(self):
+        directory = self.include_directory({"a.conf": "[aql]\ntimeout = 5\n"})
+        config = self.config('[aql]\nfail-on-skipped = true\n[include]\ndirectory = "{}"\n'.format(directory))
+        rc, out = self.run_aql(["--only-config-file", config, "--fail-on-skipped"])
+
+        self.assertNotIn(self.SKIP_HALTED, out)
+        self.assertNotIn("Skipped config file", out)
+        self.assertIn(CONNECT_FAILED, out)
+
+    def test_fail_on_skipped_with_no_config_file(self):
+        rc, out = self.run_aql(["-N", "--fail-on-skipped"])
+
+        self.assertNotIn(self.SKIP_HALTED, out)
+        self.assertIn(CONNECT_FAILED, out)
+
+    def test_fail_on_skipped_in_an_instance_section(self):
+        """[aql_x] replaces [aql] under --instance x, so its key is the one read."""
+        directory, _ = self.directory_with_a_bad_file()
+        config = self.config(
+            '[aql]\nfail-on-skipped = false\n[aql_x]\nfail-on-skipped = true\n'
+            '[include]\ndirectory = "{}"\n'.format(directory))
+
+        rc, out = self.run_aql(["--only-config-file", config, "--instance", "x"])
+        self.assert_halted(rc, out)
+
+        rc, out = self.run_aql(["--only-config-file", config])
+        self.assertNotIn(self.SKIP_HALTED, out)
+        self.assertIn(CONNECT_FAILED, out)
+
+    def test_fail_on_skipped_must_be_a_boolean(self):
+        config = self.config('[aql]\nfail-on-skipped = "yes"\n')
+        rc, out = self.run_aql(["--only-config-file", config])
+
+        self.assertEqual(rc, 255, out)
+        self.assertIn("Invalid parameter value for `fail-on-skipped` in `aql` section", out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    def test_sample_offers_fail_on_skipped(self):
+        with open(utils.absolute_path("..", "pkg", "astools.conf.sample")) as f:
+            sample = f.read()
+
+        aql = sample[sample.index("\n[aql]\n"):sample.index("\n[aql_secure]\n")]
+        line = next(line for line in aql.splitlines() if line.startswith("# fail-on-skipped = "))
+        rc, out = self.run_aql(["--only-config-file", self.config("[aql]\n" + line[2:] + "\n")])
+
+        self.assertIn(CONNECT_FAILED, out)
+        self.assertNotIn("Unknown parameter", out)
+
+    def test_help_says_what_a_skip_loses(self):
+        out = utils.run_aql(["--options"]).stdout.decode()
+
+        self.assertIn(
+            "refused: it may have held the [secret-agent] section. aql goes on without a\n"
+            "skipped file's settings: TLS settings in it are lost, and aql connects without\n"
+            "TLS. Name such a file with [include] file, which must load, or set\n"
+            "fail-on-skipped.\n",
+            out,
+        )
+        self.assertIn(
+            " --fail-on-skipped    Stop, before a password is read or aql connects, when a\n"
+            "                      file in an include directory was skipped because it\n"
+            "                      couldn't be read or parsed. Takes no value. In a config\n"
+            "                      file: fail-on-skipped = true, in [aql]. Default: false\n",
+            out,
+        )
+
     def test_missing_include_directory_stops(self):
         missing = self.path("missing.d")
         config = self.config('[include]\ndirectory = "{}"\n'.format(missing))
