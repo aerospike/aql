@@ -21,7 +21,7 @@ from parameterized import parameterized
 import utils
 
 NS = "test"
-SERVER = ["--no-config-file", "-h", utils.SERVER_IP, "-p", str(utils.PORT)]
+SERVER = utils.server_args()
 POLYGON = '{"type": "Polygon", "coordinates": [[[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]]]}'
 
 
@@ -34,15 +34,8 @@ def tearDownModule():
     utils.shutdown_containers(utils.SET_NAME)
 
 
-def aql(commands: str, args=(), env=None) -> str:
-    """Runs the commands, separated by semicolons, and returns stdout and stderr together."""
-    out = utils.run_aql(SERVER + list(args) + ["-c", commands], timeout=60, env=env)
-    return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
-
-
-def rows(commands: str, args=()) -> list:
-    """The rows of the last JSON document the commands printed."""
-    return utils.json_documents(aql(commands, ["-o", "json"] + list(args)))[-1][0]
+aql = utils.aql_commands
+rows = utils.json_rows
 
 
 def stored(set_: str, key) -> dict | None:
@@ -1104,7 +1097,7 @@ class ConfigFileOptionTest(unittest.TestCase):
             + ["-c", "get timeout; get socket_timeout; get output; get output_types; get lua_userpath; get blob_limit"],
             timeout=60, env=dict(os.environ, HOME=self.dir),
         )
-        return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+        return utils.output(out)
 
     def test_cluster_and_aql_sections(self):
         out = self.run_with(
@@ -1169,7 +1162,7 @@ class CommandLineOptionTest(unittest.TestCase):
         """65536 + 10000 once wrapped around in the C client's 16-bit port, to the server's port 10000 (TOOLS-4762)."""
         port = str(2**16 + utils.PORT)
         out = utils.run_aql(["--no-config-file", "-h", utils.SERVER_IP, "-p", port, "-c", "show namespaces"], timeout=60)
-        text = out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+        text = utils.output(out)
 
         self.assertEqual(out.returncode, 255, text)
         self.assertIn('--port: invalid value "{}", expected an integer from 1 to 65535\n'.format(port), text)

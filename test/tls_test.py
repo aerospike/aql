@@ -146,7 +146,7 @@ class TlsTest(unittest.TestCase):
             + ["-c", SHOW_NAMESPACES],
             timeout=30,
         )
-        return out.returncode, out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+        return out.returncode, utils.output(out)
 
     def assert_connected(self, rc: int, out: str):
         self.assertEqual(rc, 0, out)

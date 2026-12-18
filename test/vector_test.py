@@ -60,12 +60,10 @@ class VectorTest(unittest.TestCase):
             raise unittest.SkipTest("Database 8.2.1 added vector bins")
 
         cls.client = utils.as_client
-        cls.port = utils.PORT
-        out = utils.run_aql(["--no-config-file", "-h", utils.SERVER_IP, "-p", str(cls.port), "-c",
-                             "register module '{}'".format(utils.absolute_path("lua", "blobs.lua"))], timeout=60)
+        out = utils.aql_commands("register module '{}'".format(utils.absolute_path("lua", "blobs.lua")))
 
-        if b"1 module added" not in out.stdout:
-            raise RuntimeError("blobs.lua wasn't registered: " + out.stderr.decode(errors="replace"))
+        if "1 module added" not in out:
+            raise RuntimeError("blobs.lua wasn't registered: " + out)
 
         cls.wait_for_udf("blobs.lua")
 
@@ -84,9 +82,7 @@ class VectorTest(unittest.TestCase):
             time.sleep(0.2)
 
     def aql(self, commands: str, args=()) -> str:
-        out = utils.run_aql(["--no-config-file", "-h", utils.SERVER_IP, "-p", str(self.port)] + list(args)
-                            + ["-c", commands], timeout=60)
-        return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+        return utils.aql_commands(commands, args)
 
     def raw(self, key: str, settings: str = "") -> str:
         return self.aql("{}select v from test.{} where pk = '{}'".format(settings, SET, key), ["-o", "raw"])

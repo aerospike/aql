@@ -13,7 +13,7 @@ from parameterized import parameterized
 import utils
 
 NS = "test"
-SERVER = ["--no-config-file", "-h", utils.SERVER_IP, "-p", str(utils.PORT)]
+SERVER = utils.server_args()
 LUA = utils.absolute_path("lua")
 
 
@@ -26,13 +26,8 @@ def tearDownModule():
     utils.shutdown_containers(utils.SET_NAME)
 
 
-def aql(commands: str, args=()) -> str:
-    out = utils.run_aql(SERVER + list(args) + ["-c", commands], timeout=60)
-    return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
-
-
-def rows(commands: str, args=()) -> list:
-    return utils.json_documents(aql(commands, ["-o", "json"] + list(args)))[-1][0]
+aql = utils.aql_commands
+rows = utils.json_rows
 
 
 def register(module: str) -> str:
@@ -68,7 +63,7 @@ class ModuleTest(unittest.TestCase):
     def refused(self, path: str, error: str):
         """The file is refused, and aql goes on to the next command (TOOLS-4794)."""
         out = utils.run_aql(SERVER + ["-c", "register module '{}'; show modules".format(path)], timeout=60)
-        text = out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+        text = utils.output(out)
 
         self.assertGreaterEqual(out.returncode, 0, text)
         self.assertIn(error, text)
@@ -109,7 +104,7 @@ class ModuleTest(unittest.TestCase):
         __sprintf_chk, or overflowed the stack without FORTIFY_SOURCE (TOOLS-4794)."""
         name = "m" * (length - 4) + ".lua"
         out = utils.run_aql(SERVER + ["-c", "desc module {}; get timeout".format(name)], timeout=60)
-        text = out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+        text = utils.output(out)
 
         self.assertGreaterEqual(out.returncode, 0, text)
         self.assertIn("Module name is too long: ", text)

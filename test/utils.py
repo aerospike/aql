@@ -248,6 +248,29 @@ def run_aql(args=None, timeout=None, piped=None, stdin=None, cwd=None, env=None)
     )
 
 
+def server_args() -> list[str]:
+    """The arguments that point aql at the test server, with no config file. PORT is read when called, after a
+    plugin may have changed it."""
+    return ["--no-config-file", "-h", SERVER_IP, "-p", str(PORT)]
+
+
+def output(out: subprocess.CompletedProcess) -> str:
+    """What aql printed, stdout then stderr, as text."""
+    return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+
+
+def aql_commands(commands: str, args=(), env=None, server=None, timeout=60) -> str:
+    """Runs the commands, separated by semicolons, against the test server (or the server arguments given), and
+    returns stdout and stderr together."""
+    server = server_args() if server is None else list(server)
+    return output(run_aql(server + list(args) + ["-c", commands], timeout=timeout, env=env))
+
+
+def json_rows(commands: str, args=(), server=None) -> list:
+    """The rows of the last JSON document the commands printed."""
+    return json_documents(aql_commands(commands, ["-o", "json"] + list(args), server=server))[-1][0]
+
+
 def create_client(seed: tuple[str, int] = None):
     global as_client
 
