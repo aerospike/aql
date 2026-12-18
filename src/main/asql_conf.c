@@ -349,6 +349,9 @@ print_config_file_option()
                     "                      These forms don't change with -n. A bin name or string map\n"
                     "                      key that starts with $ gets a backslash in front, as \\$blob,\n"
                     "                      so it can't be taken for them, and one that starts with a\n"
+                    "                      backslash gets another.\n"
+                    "                      In every mode, a bin named PK is shown as \\PK, apart from\n"
+                    "                      the record's key, PK, and a bin name that starts with a\n"
                     "                      backslash gets another.\n");
 	fprintf(stdout, "                      Default: table\n");
 	fprintf(stdout, " -n, --outputtypes    Disable outputting types for values (e.g., GeoJSON, JSON)\n");

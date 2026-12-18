@@ -66,6 +66,7 @@ static void render_error(const int32_t code, const char* msg, void* view);
 static void render_ok(const char* msg, void* view);
 
 static bool each_bin(const char* name, const as_val* val, void* udata);
+static bool each_record_bin(const char* name, const as_val* val, void* udata);
 static bool each_map_entry(const as_val* key, const as_val* val, void* udata);
 static bool each_list_entry(as_val* val, void* udata);
 
@@ -186,7 +187,7 @@ render(const as_val* val, void* view)
 
 					fprintf(stdout, "*************************** %d. row ***************************\n",
 							self->rows_total + 1);
-					as_rec_foreach(rec, each_bin, self);
+					as_rec_foreach(rec, each_record_bin, self);
 
 					if (g_config->record_print_metadata) {
 						// need to notice single-record calls doesn't have digest, and print N/A
@@ -328,6 +329,22 @@ each_bin(const char* name, const as_val* val, void* udata)
 	fprintf(stdout, "%s: %s\n", name, str ? str : "");
 	free(str);
 	return true;
+}
+
+// A bin of a record. One named PK is shown as \PK, apart from the record's key, which is shown as PK, and one
+// whose name starts with a backslash gets another, so a bin named \PK stays apart from it.
+static bool
+each_record_bin(const char* name, const as_val* val, void* udata)
+{
+	char* shown = asql_shown_name(name, true, false);
+
+	if (shown == NULL) {
+		return false;
+	}
+
+	bool status = each_bin(shown, val, udata);
+	free(shown);
+	return status;
 }
 
 static bool

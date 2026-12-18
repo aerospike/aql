@@ -1,8 +1,11 @@
-"""JSON output of maps whose keys aren't all strings (TOOLS-4614).
+"""JSON output of maps whose keys aren't all strings (TOOLS-4614), and names that need a backslash (TOOLS-4794).
 
 JSON names are strings, so aql names a key that isn't one by its text: an integer in decimal, and a blob as
 BLOB(<hex>) with every byte, whatever BLOB_LIMIT is. A map with two keys of the same text, such as 7 and "7", is an
 array of [key, value] pairs instead, which keeps both.
+
+A name that starts with $ gets a backslash in JSON, apart from aql's {"$blob": ...} forms, and a bin named PK is \\PK
+in every mode, apart from the record's key.
 """
 
 import json
@@ -30,6 +33,9 @@ MAPS = {
 # Bins whose names start with $ or a backslash (TOOLS-4794).
 ESCAPED_BINS = {"$blob": "not a blob", "\\b": 2, "c$": 3}
 
+# A record whose key is stored, with a bin named PK and one named \\PK (TOOLS-4794).
+PK_BINS = {"PK": "a bin", "\\PK": "b", "x": 1}
+
 # A map whose keys collide at every level, 30 levels deep: {7: "x", "7": {7: "x", "7": ...}}.
 COLLIDED_DEPTH = 30
 COLLIDED = "bottom"
@@ -49,6 +55,7 @@ class JsonMapKeyTest(unittest.TestCase):
             utils.as_client.put(("test", SET_NAME, pk), {"m": value}, policy={"key": aerospike.POLICY_KEY_SEND})
 
         utils.as_client.put(("test", SET_NAME, "escaped_bins"), ESCAPED_BINS, policy={"key": aerospike.POLICY_KEY_SEND})
+        utils.as_client.put(("test", SET_NAME, "pk_bins"), PK_BINS, policy={"key": aerospike.POLICY_KEY_SEND})
 
         try:
             utils.as_client.put(("test", SET_NAME, "collided"), {"m": COLLIDED}, policy={"key": aerospike.POLICY_KEY_SEND})
@@ -123,17 +130,55 @@ class JsonMapKeyTest(unittest.TestCase):
         apart from it (TOOLS-4794)."""
         self.assertEqual(self.json_bin("dollar_keys"), {"\\$blob": "not a blob", "\\\\x": "backslash", "a$": 1})
 
-    def test_bins_that_start_with_dollar_get_a_backslash(self):
+    def run_select(self, mode: str, command: str) -> str:
         out = utils.run_aql(
-            [
-                "-h", self.ips[0], "-p", str(utils.PORT), "--no-config-file", "-o", "json",
-                "-c", "select * from test.{} where PK = 'escaped_bins'".format(SET_NAME),
-            ],
-            timeout=30,
+            ["-h", self.ips[0], "-p", str(utils.PORT), "--no-config-file", "-o", mode, "-c", command], timeout=30
         )
         self.assertEqual(out.returncode, 0, out.stderr.decode(errors="replace"))
-        record = utils.json_documents(out.stdout.decode())[-1][0][0]
+        return out.stdout.decode()
+
+    def json_record(self, command: str) -> dict:
+        return utils.json_documents(self.run_select("json", command))[-1][0][0]
+
+    def table_header(self, command: str) -> list:
+        out = self.run_select("table", command)
+        header = next(line for line in out.splitlines() if line.startswith("| "))
+        return [name.strip() for name in header.strip().strip("|").split("|")]
+
+    def test_bins_that_start_with_dollar_get_a_backslash(self):
+        record = self.json_record("select * from test.{} where PK = 'escaped_bins'".format(SET_NAME))
         self.assertEqual(record, {"PK": "escaped_bins", "\\$blob": "not a blob", "\\\\b": 2, "c$": 3})
+
+    def test_bin_named_pk_in_json(self):
+        """The bin replaced the record's key (TOOLS-4794)."""
+        record = self.json_record("select * from test.{} where PK = 'pk_bins'".format(SET_NAME))
+        self.assertEqual(record, {"PK": "pk_bins", "\\PK": "a bin", "\\\\PK": "b", "x": 1})
+
+    def test_bin_named_pk_in_json_with_metadata(self):
+        record = self.json_record("set record_print_metadata true; select * from test.{} where PK = 'pk_bins'"
+                                  .format(SET_NAME))
+        self.assertEqual(record["PK"], "pk_bins")
+        self.assertEqual(record["bins"], {"\\PK": "a bin", "\\\\PK": "b", "x": 1})
+
+    def test_bin_named_pk_in_a_table(self):
+        """The bin's value went in the key's column (TOOLS-4794)."""
+        out = self.run_select("table", "select * from test.{} where PK = 'pk_bins'".format(SET_NAME))
+        header = self.table_header("select * from test.{} where PK = 'pk_bins'".format(SET_NAME))
+        self.assertCountEqual(header, ["PK", "\\PK", "\\\\PK", "x"])
+        row = next(line for line in out.splitlines() if '"pk_bins"' in line)
+        cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
+        self.assertEqual(dict(zip(header, cells)), {"PK": '"pk_bins"', "\\PK": '"a bin"', "\\\\PK": '"b"', "x": "1"})
+
+    def test_bin_named_pk_in_a_selected_list(self):
+        """A bin list names its columns before any record comes: PK named the key's column."""
+        header = self.table_header("select PK, x from test.{} where PK = 'pk_bins'".format(SET_NAME))
+        self.assertEqual(header, ["\\PK", "x", "PK"])
+
+    def test_bin_named_pk_in_raw_output(self):
+        out = self.run_select("raw", "select * from test.{} where PK = 'pk_bins'".format(SET_NAME))
+        self.assertIn('\nPK: "pk_bins"\n', "\n" + out)
+        self.assertIn('\n\\PK: "a bin"\n', out)
+        self.assertIn('\n\\\\PK: "b"\n', out)
 
     def test_raw_output_is_unchanged(self):
         self.assertIn("MAP('{7:80048, 8:78348, 12:77999}')", self.select("int_keys", "raw"))

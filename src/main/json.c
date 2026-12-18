@@ -400,8 +400,9 @@ each_bin(const char* name, const as_val* val, void* udata)
 	}
 	each_bin_data* data = (each_bin_data*)udata;
 
-	// A bin named $blob is \$blob, apart from {"$blob": ...}.
-	char* shown = asql_shown_name(name, false, true);
+	// A bin named PK is \PK, apart from the record's key, and one named $blob is \$blob, apart from
+	// {"$blob": ...}.
+	char* shown = asql_shown_name(name, true, true);
 
 	if (shown == NULL) {
 		return false;

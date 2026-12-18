@@ -675,3 +675,13 @@ class ConfigFileTest(unittest.TestCase):
             "                      backslash gets another.\n",
             out,
         )
+
+    def test_help_says_a_bin_named_pk_is_escaped(self):
+        out = utils.run_aql(["--options"]).stdout.decode()
+
+        self.assertIn(
+            "                      In every mode, a bin named PK is shown as \\PK, apart from\n"
+            "                      the record's key, PK, and a bin name that starts with a\n"
+            "                      backslash gets another.\n",
+            out,
+        )

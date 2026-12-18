@@ -120,6 +120,7 @@ static void render_error(const int32_t code, const char* msg, void* view);
 static void render_ok(const char* msg, void* view);
 
 static bool each_bin(const char* name, const as_val* val, void* udata);
+static bool each_record_bin(const char* name, const as_val* val, void* udata);
 static bool each_map_entry(const as_val* key, const as_val* val, void* udata);
 static bool each_list_entry(as_val* val, void* udata);
 static bool line(table* self);
@@ -218,8 +219,10 @@ view_set_cols(as_vector *bnames, void* view)
 	uint32_t count = bnames->size < TABLE_COLS_MAX ? bnames->size : TABLE_COLS_MAX;
 
 	for (uint32_t i = 0; i < count; i++) {
-		char* bname = as_vector_get_ptr(bnames, i);
-		cell_set(&self->cols[i], bname);
+		// Named as the record's bins are, so a bin named PK has its own column, \PK.
+		char* shown = asql_shown_name(as_vector_get_ptr(bnames, i), true, false);
+		cell_set(&self->cols[i], shown);
+		free(shown);
 		self->cols[i].width++;
 	}
 	self->cols_count = count;
@@ -282,7 +285,7 @@ render(const as_val* val, void* view)
 
 				uint16_t nbins = as_rec_numbins(rec);
 				if (nbins > 0) {
-					as_rec_foreach(rec, each_bin, self);
+					as_rec_foreach(rec, each_record_bin, self);
 
 					if (g_config->record_print_metadata) {
 						
@@ -474,6 +477,22 @@ each_bin(const char* name, const as_val* val, void* udata)
 	}
 
 	return true;
+}
+
+// A bin of a record. One named PK is shown as \PK, apart from the record's key, which is shown as PK, and one
+// whose name starts with a backslash gets another, so a bin named \PK stays apart from it.
+static bool
+each_record_bin(const char* name, const as_val* val, void* udata)
+{
+	char* shown = asql_shown_name(name, true, false);
+
+	if (shown == NULL) {
+		return false;
+	}
+
+	bool status = each_bin(shown, val, udata);
+	free(shown);
+	return status;
 }
 
 static bool
