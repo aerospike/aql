@@ -192,8 +192,9 @@ class ConfigFileTest(unittest.TestCase):
             "A file that --config-file, --only-config-file or [include] file names must be\n"
             "read and parsed, and a directory that [include] directory names must be\n"
             "opened, or aql stops. That holds wherever the [include] is, in a default\n"
-            "configuration file too. A file or subdirectory in an include directory that\n"
-            "can't be read or parsed is skipped,",
+            "configuration file too. A file in an include directory, or in a directory in\n"
+            "it, must parse too. One that can't be read, isn't a regular file, or has a\n"
+            "value aql refuses is skipped, as is a directory in it that can't be opened,\n",
             out,
         )
 
@@ -202,8 +203,9 @@ class ConfigFileTest(unittest.TestCase):
     SKIP_HALTED = "Error: a config file was skipped, and fail-on-skipped is set\n"
 
     def directory_with_a_bad_file(self) -> tuple[str, str]:
-        """An include directory with a file that doesn't parse, which is skipped."""
-        directory = self.include_directory({"tls.conf": "[cluster]\ntls-enable = true\n[no\n"})
+        """An include directory with a file that has a value aql refuses, which is skipped. A file that doesn't
+        parse stops aql."""
+        directory = self.include_directory({"tls.conf": "[cluster]\ntls-enable = true\ntls-name = 5\n"})
         return directory, os.path.join(directory, "tls.conf")
 
     def assert_halted(self, rc: int, out: str, requests: list | None = None):
@@ -226,7 +228,8 @@ class ConfigFileTest(unittest.TestCase):
         self.assertIn("Skipped config file {}: Permission denied\n".format(path), out)
         self.assert_halted(rc, out, requests)
 
-    def test_fail_on_skipped_stops_on_a_file_that_does_not_parse(self):
+    def test_fail_on_skipped_stops_before_the_secret_agent(self):
+        """The skipped file held no [secret-agent] section, so without the flag the agent would be asked."""
         directory, path = self.directory_with_a_bad_file()
         rc, out, requests = self.run_with_include_directory(directory, SECRET_PASSWORD + ["--fail-on-skipped"])
 
@@ -290,8 +293,9 @@ class ConfigFileTest(unittest.TestCase):
         self.assertIn(CONNECT_FAILED, out)
 
     def test_fail_on_skipped_in_an_instance_section(self):
-        """[aql_x] replaces [aql] under --instance x, so its key is the one read."""
-        directory, _ = self.directory_with_a_bad_file()
+        """[aql_x] replaces [aql] under --instance x, so its key is the one read. The file is skipped either way:
+        [cluster] and [cluster_x] each have a bad value."""
+        directory = self.include_directory({"tls.conf": "[cluster]\ntls-name = 5\n[cluster_x]\ntls-name = 5\n"})
         config = self.config(
             '[aql]\nfail-on-skipped = false\n[aql_x]\nfail-on-skipped = true\n'
             '[include]\ndirectory = "{}"\n'.format(directory))
@@ -300,6 +304,7 @@ class ConfigFileTest(unittest.TestCase):
         self.assert_halted(rc, out)
 
         rc, out = self.run_aql(["--only-config-file", config])
+        self.assertIn("Skipped config file", out)
         self.assertNotIn(self.SKIP_HALTED, out)
         self.assertIn(CONNECT_FAILED, out)
 
@@ -326,17 +331,17 @@ class ConfigFileTest(unittest.TestCase):
         out = utils.run_aql(["--options"]).stdout.decode()
 
         self.assertIn(
-            "refused: it may have held the [secret-agent] section. aql goes on without a\n"
-            "skipped file's settings: TLS settings in it are lost, and aql connects without\n"
-            "TLS. Name such a file with [include] file, which must load, or set\n"
-            "fail-on-skipped.\n",
+            "[secret-agent] section. aql goes on without a skipped file's settings: TLS\n"
+            "settings in it are lost, and aql connects without TLS. Name such a file with\n"
+            "[include] file, which must load, or set fail-on-skipped.\n",
             out,
         )
         self.assertIn(
             " --fail-on-skipped    Stop, before a password is read or aql connects, when a\n"
-            "                      file in an include directory was skipped because it\n"
-            "                      couldn't be read or parsed. Takes no value. In a config\n"
-            "                      file: fail-on-skipped = true, in [aql]. Default: false\n",
+            "                      file in an include directory was skipped: it couldn't\n"
+            "                      be read, or aql refused a value in it. Takes no value.\n"
+            "                      In a config file: fail-on-skipped = true, in [aql].\n"
+            "                      Default: false\n",
             out,
         )
 
@@ -357,13 +362,30 @@ class ConfigFileTest(unittest.TestCase):
         self.assertIn(not_asking(path), out)
         self.assertNotIn(CONNECT_FAILED, out)
 
-    def test_file_that_does_not_parse_refuses_secrets(self):
-        directory = self.include_directory({"agent.conf": '[secret-agent]\nsa-ca-file = "/x.pem"\n[no\n'})
-        path = os.path.join(directory, "agent.conf")
-        rc, out, requests = self.run_with_include_directory(directory)
+    @parameterized.expand(
+        [
+            ("syntax_error", "agent.conf", '[secret-agent]\nsa-ca-file = "/x.pem"\n[no\n', "line 3: "),
+            ("unclosed_quote", "tls.conf", '[cluster]\ntls-enable = true\ntls-name = "db.prod\n',
+             "line 3: unterminated quote"),
+            ("nul_byte", "tls.conf", "[cluster]\ntls-enable = true\n\0", "file contains a NUL byte"),
+            ("in_a_subdirectory", os.path.join("sub", "tls.conf"), "[cluster]\n[no\n", "line 2: "),
+        ]
+    )
+    def test_file_that_does_not_parse_stops(self, _, name, content, error):
+        """It was skipped, and aql went on without what it held, such as the TLS settings: a literal password went
+        out without TLS. It now stops aql, as a named file that doesn't parse does (TOOLS-4794)."""
+        directory = self.include_directory({})
+        path = os.path.join(directory, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write(path, content)
+        rc, out, requests = self.run_with_include_directory(directory, ["-U", "admin", "-P", "literal"])
 
-        self.assertIn("Skipped config file {}\n".format(path), out)
-        self.assert_refused(path, rc, out, requests)
+        self.assertEqual(rc, 255, out)
+        self.assertIn("Parse error `{}".format(error), out)
+        self.assertIn("in file [1:{}]\n".format(path), out)
+        self.assertNotIn("Skipped config file", out)
+        self.assertNotIn(CONNECT_FAILED, out)
+        self.assertEqual(requests, [])
 
     @unittest.skipIf(os.geteuid() == 0, "root can read any file")
     def test_unreadable_file_refuses_secrets(self):
@@ -414,7 +436,7 @@ class ConfigFileTest(unittest.TestCase):
         ]
     )
     def test_other_password_forms_work_after_a_skipped_file(self, _, args):
-        directory = self.include_directory({"agent.conf": "[no\n"})
+        directory = self.include_directory({"agent.conf": "[cluster]\nunknown-key = 1\n"})
 
         with mock.patch.dict(os.environ, {"AQL_TEST_SHORT_PW": "s3cret"}):
             rc, out, requests = self.run_with_include_directory(directory, ["-U", "admin"] + args)

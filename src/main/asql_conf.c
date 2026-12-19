@@ -368,9 +368,10 @@ print_config_file_option()
                     "                      Default: 32 at a terminal, otherwise 0. A pseudo-terminal,\n"
                     "                      as under ssh -t or docker exec -t, is a terminal.\n");
 	fprintf(stdout, " --fail-on-skipped    Stop, before a password is read or aql connects, when a\n"
-                    "                      file in an include directory was skipped because it\n"
-                    "                      couldn't be read or parsed. Takes no value. In a config\n"
-                    "                      file: fail-on-skipped = true, in [aql]. Default: false\n");
+                    "                      file in an include directory was skipped: it couldn't\n"
+                    "                      be read, or aql refused a value in it. Takes no value.\n"
+                    "                      In a config file: fail-on-skipped = true, in [aql].\n"
+                    "                      Default: false\n");
 	fprintf(stdout, " -T, --timeout=ms     Set the timeout (ms) for commands. Default: 1000\n");
 	fprintf(stdout, " --socket-timeout=ms  Set the socket idle timeout (ms) for commands.\n");
 	fprintf(stdout, "                      Default: same as C client\n");
@@ -440,12 +441,13 @@ print_config_help(int argc, char* argv[])
 	fprintf(stdout, "A file that --config-file, --only-config-file or [include] file names must be\n");
 	fprintf(stdout, "read and parsed, and a directory that [include] directory names must be\n");
 	fprintf(stdout, "opened, or aql stops. That holds wherever the [include] is, in a default\n");
-	fprintf(stdout, "configuration file too. A file or subdirectory in an include directory that\n");
-	fprintf(stdout, "can't be read or parsed is skipped, and then 'secrets:' passwords are\n");
-	fprintf(stdout, "refused: it may have held the [secret-agent] section. aql goes on without a\n");
-	fprintf(stdout, "skipped file's settings: TLS settings in it are lost, and aql connects without\n");
-	fprintf(stdout, "TLS. Name such a file with [include] file, which must load, or set\n");
-	fprintf(stdout, "fail-on-skipped.\n");
+	fprintf(stdout, "configuration file too. A file in an include directory, or in a directory in\n");
+	fprintf(stdout, "it, must parse too. One that can't be read, isn't a regular file, or has a\n");
+	fprintf(stdout, "value aql refuses is skipped, as is a directory in it that can't be opened,\n");
+	fprintf(stdout, "and then 'secrets:' passwords are refused: it may have held the\n");
+	fprintf(stdout, "[secret-agent] section. aql goes on without a skipped file's settings: TLS\n");
+	fprintf(stdout, "settings in it are lost, and aql connects without TLS. Name such a file with\n");
+	fprintf(stdout, "[include] file, which must load, or set fail-on-skipped.\n");
 	fprintf(stdout, "\n\n");
 }
 
@@ -1978,7 +1980,11 @@ config_from_file(asql_config* c, const char* instance, const char* fname, int le
 	wipe(iobuf, sizeof(iobuf));
 
 	if (! conftab) {
-		// errbuf says why it didn't parse.
+		// errbuf says why it didn't parse. A file in an include directory that doesn't parse stops aql, as a named
+		// file does: it was skipped, and aql went on without what it held, such as the TLS settings.
+		if (kind == CONF_IN_DIR) {
+			c->base.sa.load_stopped = true;
+		}
 	}
 	else if (! config_secret_agent(conftab, c, instance, errbuf)) {
 		c->base.sa.section_rejected = true;

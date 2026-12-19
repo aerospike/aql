@@ -148,9 +148,10 @@
                                     # table and raw output; 0 shows them all.
                                     # Default: 32 at a terminal, otherwise 0
 # fail-on-skipped = false           # Stops aql when a file in an include
-                                    # directory can't be read or parsed. aql
-                                    # otherwise goes on without its settings:
-                                    # TLS settings in it are lost.
+                                    # directory can't be read or has a value
+                                    # aql refuses. aql otherwise goes on
+                                    # without its settings: TLS settings in
+                                    # it are lost.
 # timeout = 1000                    # in ms for all request
 # socket-timeout = 1000             # in ms for all request
 # udfuser = "/opt/aerospike/usr"

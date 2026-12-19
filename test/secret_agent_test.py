@@ -942,7 +942,7 @@ class SecretAgentOptionTest(unittest.TestCase):
         not followed, so a link to a directory with settings was neither read nor recorded."""
         port, requests = self.answering_agent()
         directory = self.include_directory({"agent.conf": "[secret-agent]\nsa-port = {}\n".format(port),
-                                            "bad.conf": "[no\n"})
+                                            "bad.conf": "[cluster]\nunknown-key = 1\n"})
         os.symlink(directory, os.path.join(directory, "loop"))
         os.symlink(directory, os.path.join(directory, "again"))
         config = self.config(

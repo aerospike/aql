@@ -121,8 +121,8 @@ typedef struct asql_base_config {
 	int socket_timeout_ms;
 	char* lua_userpath;
 	char* auth_mode;
-	// A config file in an include directory was skipped: it couldn't be read or parsed. Unlike sa.skipped, it's
-	// set whatever the file held.
+	// A config file in an include directory was skipped: it couldn't be read, or had a value aql refuses. Unlike
+	// sa.skipped, it's set whatever the file held.
 	bool files_skipped;
 	// Stop when a config file was skipped (--fail-on-skipped, or fail-on-skipped in [aql]).
 	bool fail_on_skipped;
