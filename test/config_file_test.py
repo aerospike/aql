@@ -393,7 +393,10 @@ class ConfigFileTest(unittest.TestCase):
             "settings: TLS settings in it are lost, and aql connects without TLS. Name a\n"
             "file that must load with [include] file, or set fail-on-skipped. An include\n"
             "directory's files are read in the order of their paths, sorted byte by byte:\n"
-            "where two set the same key, the one whose path sorts last wins.\n",
+            "where two set the same key, the one whose path sorts last wins.\n"
+            "Files an editor or a package manager leaves there are passed over: vim's swap\n"
+            "files (.NAME.swp), emacs' .#NAME and #NAME#, and names that end with '~',\n"
+            ".rpmsave, .rpmnew, .rpmorig, .dpkg-old, .dpkg-new or .dpkg-dist.\n",
             out,
         )
         self.assertIn(
@@ -649,6 +652,49 @@ class ConfigFileTest(unittest.TestCase):
 
         self.assertIn("127.0.0.1:{}".format(last), out)
         self.assertNotIn("127.0.0.1:{}".format(first), out)
+
+    @parameterized.expand([(name,) for name in [
+        "tls.conf~", "tls.conf.rpmsave", "tls.conf.rpmnew", "tls.conf.rpmorig", "tls.conf.dpkg-old",
+        "tls.conf.dpkg-new", "tls.conf.dpkg-dist", ".tls.conf.swo", ".#tls.conf", "#tls.conf#",
+    ]])
+    def test_leftover_copy_is_not_read(self, name):
+        """A backup or a package's copy of a file sorts after it, so its old settings won (TOOLS-4794)."""
+        current, old = self.two_closed_ports()
+        directory = self.include_directory({
+            "tls.conf": "[cluster]\nport = {}\n".format(current),
+            name: "[cluster]\nport = {}\n".format(old),
+        })
+        out = self.connect_output(directory)
+
+        self.assertIn("127.0.0.1:{}".format(current), out)
+        self.assertNotIn("Skipped", out)
+
+    def test_hidden_file_is_read(self):
+        """Only an editor's or a package's leftovers are passed over: a hidden file a user named is read, as is
+        Kubernetes' "..data" (TOOLS-4794)."""
+        hidden = closed_port()
+        directory = self.include_directory({
+            "a.conf": "[aql]\ntimeout = 5000\n",
+            ".mysecret.conf": "[cluster]\nport = {}\n".format(hidden),
+        })
+        out = self.connect_output(directory)
+
+        self.assertIn("127.0.0.1:{}".format(hidden), out)
+
+    def test_vim_swap_file_is_not_read(self):
+        """Vim's swap file has the edited file's mode and NUL bytes, so while the file was open, aql stopped with a
+        parse error, or, for a user who couldn't read it, skipped it (TOOLS-4794)."""
+        directory = self.include_directory({"tls.conf": "[cluster]\nport = 3000\n"})
+        swap = os.path.join(directory, ".tls.conf.swp")
+
+        with open(swap, "wb") as f:
+            f.write(b"b0VIM 9.1\0\0\0\0" + b"\0" * 100)
+
+        rc, out, requests = self.run_with_include_directory(directory)
+
+        self.assertNotIn("NUL byte", out)
+        self.assertNotIn("Skipped", out)
+        self.assertEqual(len(requests), 1, out)
 
     def test_value_of_the_wrong_type_in_an_include_directory_stops(self):
         """config_str() cleared the password before it read the new value, so `password = 5` left it NULL, the file

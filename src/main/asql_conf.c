@@ -19,6 +19,7 @@
 // Includes.
 //
 
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -454,6 +455,9 @@ print_config_help(int argc, char* argv[])
 	fprintf(stdout, "file that must load with [include] file, or set fail-on-skipped. An include\n");
 	fprintf(stdout, "directory's files are read in the order of their paths, sorted byte by byte:\n");
 	fprintf(stdout, "where two set the same key, the one whose path sorts last wins.\n");
+	fprintf(stdout, "Files an editor or a package manager leaves there are passed over: vim's swap\n");
+	fprintf(stdout, "files (.NAME.swp), emacs' .#NAME and #NAME#, and names that end with '~',\n");
+	fprintf(stdout, ".rpmsave, .rpmnew, .rpmorig, .dpkg-old, .dpkg-new or .dpkg-dist.\n");
 	fprintf(stdout, "\n\n");
 }
 
@@ -1804,8 +1808,43 @@ dir_entries_free(dir_entry* entries, size_t count)
 	free(entries);
 }
 
-// The entries of a directory, without "." and "..", and stat()ed: a link is followed, to a file or to a directory,
-// as in a Kubernetes ConfigMap mount ("..data -> ..<timestamp>"). Returns false, with *err set, on a read error
+// A name in an include directory that an editor or a package manager leaves, which isn't read, nor counted as a
+// skip. Vim's swap file (".tls.conf.swp", then ".swo", ".swn", ...) has the edited file's mode and NUL bytes, so
+// aql stopped while the file was open. A backup ("tls.conf~") or a package's copy ("tls.conf.rpmsave") sorts after
+// its file, so the old settings won. Emacs leaves ".#tls.conf" and "#tls.conf#" (TOOLS-4794). Any other hidden
+// name, such as ".mysecret.conf" or Kubernetes' "..data", is read.
+static bool
+config_leftover(const char* name)
+{
+	static const char* const suffixes[] = {
+		"~", ".rpmsave", ".rpmnew", ".rpmorig", ".dpkg-old", ".dpkg-new", ".dpkg-dist"
+	};
+
+	size_t len = strlen(name);
+
+	// Vim: a hidden name ending in ".sw" and a letter.
+	if (name[0] == '.' && len > 4 && strncmp(name + len - 4, ".sw", 3) == 0 &&
+			isalpha((unsigned char)name[len - 1])) {
+		return true;
+	}
+
+	// Emacs: a lock file and an auto-save file.
+	if (strncmp(name, ".#", 2) == 0 || (len >= 2 && name[0] == '#' && name[len - 1] == '#')) {
+		return true;
+	}
+
+	for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+		size_t slen = strlen(suffixes[i]);
+
+		if (len >= slen && strcmp(name + len - slen, suffixes[i]) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The entries of a directory, without "." and ".." and leftovers (config_leftover()), and stat()ed: a link is
+// followed, to a file or to a directory, as in a Kubernetes ConfigMap mount ("..data -> ..<timestamp>"). Returns false, with *err set, on a read error
 // (errno), on more than CONF_FILES_MAX entries (E2BIG) or out of memory (ENOMEM).
 static bool
 dir_entries_read(DIR* dp, const char* dirname, dir_entry** out, size_t* out_count, int* err)
@@ -1818,7 +1857,8 @@ dir_entries_read(DIR* dp, const char* dirname, dir_entry** out, size_t* out_coun
 	// readdir() returns NULL at the end and on an error, which only errno tells apart. The loop's continues skip
 	// anything at the end of its body, so errno is reset in its condition.
 	while ((errno = 0, (entry = readdir(dp)) != NULL)) {
-		if (strcmp(".", entry->d_name) == 0 || strcmp("..", entry->d_name) == 0) {
+		if (strcmp(".", entry->d_name) == 0 || strcmp("..", entry->d_name) == 0 ||
+				config_leftover(entry->d_name)) {
 			continue;
 		}
 
