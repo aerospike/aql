@@ -470,7 +470,8 @@ class SettingTest(unittest.TestCase):
 
         self.assertEqual(record[2], {"a": 2})
         self.assertGreater(record[1]["ttl"], 900)
-        self.assertLessEqual(record[1]["ttl"], 1000)
+        # The server counts the TTL from its void time in whole seconds, so a read in the same second can give 1001.
+        self.assertLessEqual(record[1]["ttl"], 1001)
 
     @parameterized.expand([("single", "'/x"), ("mixed", "\"/x'"), ("lone", "'")])
     def test_set_refuses_an_unclosed_quote(self, _, value):
