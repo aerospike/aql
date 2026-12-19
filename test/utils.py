@@ -13,7 +13,10 @@ import aerospike
 import docker
 
 SET_NAME = "aql-tests"
-AEROSPIKE_VERSION = "latest"
+# The aerospike/aerospike-server-enterprise tag that run_containers starts, such as "8.1". CI sets it for each
+# supported server version; unset, the suites use the newest release. The server runs with the evaluation feature
+# key that each Enterprise Edition image carries in /etc/aerospike/features.conf, which allows a single node.
+AEROSPIKE_VERSION = os.environ.get("AEROSPIKE_VERSION") or "latest"
 PORT = 10000
 SERVER_IP = "127.0.0.1"
 CONTAINER_NAME = "aql-test-server"
@@ -99,8 +102,18 @@ def run_containers(
 
     client = _get_docker_client()
     version = version or AEROSPIKE_VERSION
-    image = "aerospike/aerospike-server:{}".format(version)
+    image = "aerospike/aerospike-server-enterprise:{}".format(version)
 
+    # Remove existing container if present
+    try:
+        old = client.containers.get(CONTAINER_NAME)
+        old.remove(force=True)
+    except:
+        pass
+
+    # A fresh state directory, so no module or index a run before left in the SMD comes back, and a newer
+    # server's SMD doesn't reach an older one.
+    _remove_work_dir()
     _init_work_dir()
 
     mount_dir = absolute_path(WORK_DIRECTORY)
@@ -110,13 +123,6 @@ def run_containers(
     cmd = "/usr/bin/asd --foreground --config-file {}/{}".format(
         CONTAINER_DIR, conf_name
     )
-
-    # Remove existing container if present
-    try:
-        old = client.containers.get(CONTAINER_NAME)
-        old.remove(force=True)
-    except:
-        pass
 
     try:
         print("Pulling image: {}".format(image))
@@ -143,8 +149,30 @@ def run_containers(
     )
 
     _wait_for_server()
+    _check_server_version(version)
 
     return [SERVER_IP]
+
+
+def _check_server_version(version: str):
+    """Fails unless the server is the version the tag names, so a matrix job can't test latest by mistake."""
+    if version == "latest":
+        return
+
+    client = aerospike.client({"hosts": [(SERVER_IP, PORT)], "timeout": 3000}).connect()
+
+    try:
+        for error, response in client.info_all("build").values():
+            if error is None:
+                actual = response.split("\t")[-1].strip()
+
+                if actual != version and not actual.startswith(version + "."):
+                    raise RuntimeError("asked for server {}, got {}".format(version, actual))
+                return
+    finally:
+        client.close()
+
+    raise RuntimeError("no node answered the build info command")
 
 
 def _wait_for_server(timeout=30):
@@ -189,27 +217,58 @@ def check_for_valgrind() -> bool:
     return os.path.isfile("valgrind")
 
 
-def run_aql(args=None, timeout=None, piped=None, stdin=None) -> subprocess.CompletedProcess:
-    cmds = [
-        "../target/Linux-x86_64/bin/aql",
-        "../target/Darwin-x86_64/bin/aql",
-        "../target/Darwin-arm64/bin/aql",
-        "target/Linux-x86_64/bin/aql",
-        "target/Darwin-x86_64/bin/aql",
-        "target/Darwin-arm64/bin/aql",
-    ]
+def aql_path() -> str:
+    """The built aql for this host, as an absolute path, so a test can run it from another directory. Another
+    platform's build, such as a Rosetta one on an Apple silicon Mac, is never picked up."""
+    # The build names its directory `uname -s`-`uname -m`.
+    host = os.uname()
+    path = absolute_path("..", "target", "{}-{}".format(host.sysname, host.machine), "bin", "aql")
 
-    cmd = [cmd for cmd in cmds if os.path.isfile(cmd)]
+    if os.path.isfile(path):
+        return path
+
+    raise FileNotFoundError("aql isn't built: no {}".format(path))
+
+
+def run_aql(args=None, timeout=None, piped=None, stdin=None, cwd=None, env=None) -> subprocess.CompletedProcess:
+    cmd = [aql_path()]
     args = [] if args is None else args
     cmd.extend(args)
     if piped is None and stdin is None:
-        return subprocess.run(cmd, capture_output=True, timeout=timeout)
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd, env=env)
 
     # A new session has no controlling terminal, so aql reads the piped stdin.
     if stdin is not None:
-        return subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=stdin, start_new_session=True)
+        return subprocess.run(
+            cmd, capture_output=True, timeout=timeout, stdin=stdin, start_new_session=True, cwd=cwd, env=env
+        )
 
-    return subprocess.run(cmd, capture_output=True, timeout=timeout, input=piped.encode(), start_new_session=True)
+    return subprocess.run(
+        cmd, capture_output=True, timeout=timeout, input=piped.encode(), start_new_session=True, cwd=cwd, env=env
+    )
+
+
+def server_args() -> list[str]:
+    """The arguments that point aql at the test server, with no config file. PORT is read when called, after a
+    plugin may have changed it."""
+    return ["--no-config-file", "-h", SERVER_IP, "-p", str(PORT)]
+
+
+def output(out: subprocess.CompletedProcess) -> str:
+    """What aql printed, stdout then stderr, as text."""
+    return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+
+
+def aql_commands(commands: str, args=(), env=None, server=None, timeout=60) -> str:
+    """Runs the commands, separated by semicolons, against the test server (or the server arguments given), and
+    returns stdout and stderr together."""
+    server = server_args() if server is None else list(server)
+    return output(run_aql(server + list(args) + ["-c", commands], timeout=timeout, env=env))
+
+
+def json_rows(commands: str, args=(), server=None) -> list:
+    """The rows of the last JSON document the commands printed."""
+    return json_documents(aql_commands(commands, ["-o", "json"] + list(args), server=server))[-1][0]
 
 
 def create_client(seed: tuple[str, int] = None):
@@ -275,6 +334,60 @@ def delete_sindex(name, ns):
         "sindex-delete:ns={};indexname={}".format(ns, name)
     )
     print("Successfully deleted secondary index", name)
+
+
+def create_index(name: str, set_: str, bin: str, type_: str, itype: str = "default", ns: str = "test"):
+    """Creates a secondary index with the info command every supported server takes, and waits until it can be
+    queried. type_ is numeric, string or geo2dsphere; itype is default, list, mapkeys or mapvalues."""
+    created = as_client.info_all(
+        "sindex-create:namespace={};set={};indexname={};indextype={};indexdata={},{}".format(
+            ns, set_, name, itype, bin, type_
+        )
+    )
+
+    deadline = time.time() + 30
+
+    while time.time() < deadline:
+        for error, response in as_client.info_all("sindex-list:").values():
+            # A node that answers with an error is asked again, until the deadline.
+            if error is not None:
+                continue
+
+            indexes = response.split("\t")[-1].split(";")
+
+            if any("indexname={}:".format(name) in i and "state=RW" in i for i in indexes):
+                return
+
+        time.sleep(0.2)
+
+    raise RuntimeError("index {} wasn't ready in 30 seconds; sindex-create answered {}".format(name, created))
+
+
+def json_documents(output: str) -> list:
+    """The JSON documents aql printed in JSON output mode, in order. A command that returns rows prints [rows,
+    status]; one that doesn't prints [status]."""
+    decoder = json.JSONDecoder()
+    output = "\n" + output
+    documents = []
+    i = output.find("\n[")
+
+    while i >= 0:
+        document, end = decoder.raw_decode(output, i + 1)
+        documents.append(document)
+        i = output.find("\n[", end)
+
+    return documents
+
+
+def server_version() -> tuple[int, int, int]:
+    """The major, minor and patch version of the server that as_client is connected to, as in (8, 1, 2)."""
+    for error, response in as_client.info_all("build").values():
+        if error is None:
+            # The response is "build\t8.1.2.6\n".
+            major, minor, patch = response.split("\t")[-1].strip().split(".")[:3]
+            return int(major), int(minor), int(patch)
+
+    raise RuntimeError("no node answered the build info command")
 
 
 def parse_json_output(output: bytes) -> dict[str, Any]:

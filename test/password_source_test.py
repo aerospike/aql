@@ -1,7 +1,6 @@
 import base64
 import contextlib
 import functools
-import glob
 import os
 import pty
 import select
@@ -29,6 +28,9 @@ UNREACHABLE = ["-h", "127.0.0.1", "-p", "1", "-c", "show namespaces"]
 CONNECT_FAILED = "Error -10:"
 TLS_KEY_FAILED = "Error -9:"
 PKI_PASSWORD_REJECTED = "Error 64:"
+# PKI sends no user and no password, so aql neither asks for one nor gives one to the client, which refuses any:
+# the login reaches the client's check that PKI needs TLS (TOOLS-4794).
+PKI_NEEDS_TLS = "TLS is required for external or PKI authentication"
 NO_USER_WARNING = "Warning: {}: ignored because no user is set\n"
 MACOS_GETPASS = "macOS getpass keeps at most 128 typed characters"
 
@@ -202,7 +204,7 @@ def literal_login(password: str) -> bytes:
 
 def run_with_prompt(args, typed: str, config=None, target=UNREACHABLE, stdin=None) -> str:
     """Runs aql with a pty as its controlling terminal and, if stdin is a file descriptor, that as its stdin."""
-    aql = os.path.abspath((glob.glob("target/*/bin/aql") + glob.glob("../target/*/bin/aql"))[0])
+    aql = utils.aql_path()
     conf = ["--only-config-file", config] if config else ["--no-config-file"]
     argv = [aql] + conf + args + target
     pid, fd = pty.fork()
@@ -253,7 +255,7 @@ def run_with_terminal_stdin(
     """Runs aql in a new session with a pty as stdin but not as its controlling terminal, as under setsid
     or su -c, types into it or interrupts it with signum, and returns the output, what the terminal echoed
     and whether echo is on after. aql starts with the signals in ignore ignored, as under nohup."""
-    aql = os.path.abspath((glob.glob("target/*/bin/aql") + glob.glob("../target/*/bin/aql"))[0])
+    aql = utils.aql_path()
     conf = ["--only-config-file", config] if config else ["--no-config-file"]
     master, slave = pty.openpty()
     proc = subprocess.Popen(
@@ -613,13 +615,26 @@ class PasswordSourceTest(unittest.TestCase):
         rc, out = run(["-U", "admin", "-P", "env:" + VAR, "--auth", mode])
 
         self.assertNotIn("--password:", out)
-        self.assertIn(PKI_PASSWORD_REJECTED, out)
+        self.assertNotIn(PKI_PASSWORD_REJECTED, out)
+        self.assertNotIn("Invalid password", out)
+        self.assertIn(PKI_NEEDS_TLS, out)
 
     def test_pki_does_not_check_password_length(self):
         rc, out = run(["-U", "admin", "-P", "p" * 64, "--auth", "PKI"])
 
         self.assertNotIn("longer than", out)
-        self.assertIn("Invalid password for user name `admin`", out)
+        self.assertNotIn("Invalid password", out)
+        self.assertIn(PKI_NEEDS_TLS, out)
+
+    def test_pki_with_a_user_and_no_password(self):
+        """With a user, the C client 8.0.0 refused the empty password aql gave it, so -U <user> --auth PKI couldn't
+        log in at all (TOOLS-4794)."""
+        rc, out = run(["-U", "admin", "--auth", "PKI"], piped="")
+
+        self.assertNotIn("Enter Password: ", out)
+        self.assertNotIn("Invalid password", out)
+        self.assertNotIn(PKI_PASSWORD_REJECTED, out)
+        self.assertIn(PKI_NEEDS_TLS, out)
 
     def test_pki_without_user_does_not_warn(self):
         rc, out = run(["-P", "env:" + VAR, "--auth", "PKI"])
@@ -627,11 +642,12 @@ class PasswordSourceTest(unittest.TestCase):
         self.assertNotIn("ignored", out)
         self.assertNotIn("--password:", out)
 
-    def test_pki_still_prompts(self):
+    def test_pki_does_not_prompt(self):
         out = run_with_prompt(["-U", "admin", "--auth", "PKI", "-P"], "p" * 64)
 
-        self.assertIn("Enter Password: ", out)
-        self.assertNotIn("longer than", out)
+        self.assertNotIn("Enter Password: ", out)
+        self.assertNotIn("Invalid password", out)
+        self.assertIn(PKI_NEEDS_TLS, out)
 
     @parameterized.expand(
         [
@@ -830,6 +846,27 @@ class PasswordReachesServerTest(unittest.TestCase):
         padded = " " + SECRET + " "
 
         self.assertEqual(capture_login(["-U", "admin", "-P"], piped=padded + "\n"), literal_login(padded))
+
+    @parameterized.expand([("no_input", ""), ("white_space", "  \n")])
+    def test_empty_piped_value_is_refused(self, _, piped):
+        """Every other source refuses an empty password; an empty stdin gave one (TOOLS-4794)."""
+        rc, out = run(["-U", "admin", "-P"], piped=piped)
+
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("--password: password from stdin is empty", out)
+        self.assertNotIn(CONNECT_FAILED, out)
+        self.assertNotIn("Invalid password", out)
+
+    def test_stdin_that_cant_be_read_is_reported(self):
+        """A read error was taken as the end of an empty password (TOOLS-4794)."""
+        directory = os.open(os.path.dirname(os.path.abspath(__file__)), os.O_RDONLY)
+        self.addCleanup(os.close, directory)
+        out = utils.run_aql(["--no-config-file", "-U", "admin", "-P"] + UNREACHABLE, stdin=directory)
+        text = out.stdout.decode() + out.stderr.decode()
+
+        self.assertNotEqual(out.returncode, 0, text)
+        self.assertIn("--password: cannot read the password from stdin: Is a directory", text)
+        self.assertNotIn(CONNECT_FAILED, text)
 
     def test_piped_value_prompts_on_stderr(self):
         """docker exec -i, kubectl exec -i and ssh without -t have no terminal, but a person may be typing."""

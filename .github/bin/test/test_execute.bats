@@ -7,6 +7,7 @@ setup() {
   REPO_ROOT="$(cd "$BATS_TEST_DIRNAME/../../.." && pwd)"
   VERSION_FILE="$REPO_ROOT/VERSION"
   load "$BATS_TEST_DIRNAME/version_lib.sh"
+  load "$BATS_TEST_DIRNAME/package_lib.sh"
 }
 
 @test "can run aql" {
@@ -30,4 +31,40 @@ setup() {
   echo "reported:"
   echo "$output"
   assert_version_output "$output" "$expected"
+}
+
+@test "aql loads OpenSSL from a host package" {
+  [ -n "$(installed_with)" ] || skip "aql was not installed from a deb or rpm"
+
+  run loaded_openssl
+  echo "$output"
+  [ "$status" -eq 0 ]
+  grep -q '^libssl\.so' <<< "$output"
+  grep -q '^libcrypto\.so' <<< "$output"
+
+  local lib path owner
+  while read -r lib path; do
+    owner="$(owning_package "$path")"
+    echo "$lib -> $path (${owner:-no package})"
+    [ -n "$owner" ]
+    [ "$owner" != aerospike-aql ]
+  done <<< "$output"
+}
+
+@test "the aql package declares the OpenSSL it loads" {
+  [ -n "$(installed_with)" ] || skip "aql was not installed from a deb or rpm"
+
+  local declared loaded
+  declared="$(declared_dependencies)"
+  loaded="$(loaded_openssl)"
+  echo "declared: $(tr '\n' ' ' <<< "$declared")"
+  [ -n "$loaded" ]
+
+  local lib path owner
+  while read -r lib path; do
+    owner="$(owning_package "$path")"
+    echo "$lib comes from ${owner:-no package}"
+    [ -n "$owner" ]
+    grep -qxF "$owner" <<< "$declared"
+  done <<< "$loaded"
 }

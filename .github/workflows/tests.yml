@@ -3,12 +3,31 @@ name: E2E Tests
 on:
   push:
     branches: ["*"]
-  pull_request:
-    branches: ["dependabot/**"]
 
 jobs:
   e2e-tests:
+    name: E2E (server ${{ matrix.server }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Every suite. The server is the newest Enterprise Edition release, with the single-node
+          # evaluation feature key its image carries; the Secret Agent and TLS suites pin their own image.
+          - server: latest
+            target: test
+          # Only the suites that start a server with utils.run_containers, on each supported Database version.
+          # Drop a version when it reaches end of life:
+          # https://aerospike.com/docs/database/reference/platform-support/
+          # 7.2 reached end of life on October 6, 2026, but is informally supported until April 2027.
+          - server: "7.2"
+            target: test-server
+          - server: "8.0"
+            target: test-server
+          - server: "8.1"
+            target: test-server
+          - server: "8.2"
+            target: test-server
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
@@ -46,7 +65,11 @@ jobs:
       - name: Install test dependencies
         run: make init
 
-      - name: Build and run E2E tests
+      - name: Build and run E2E tests (make ${{ matrix.target }})
         env:
-          FEATKEY: ${{ secrets.FEAT_KEY_B64 }}
-        run: make test
+          AEROSPIKE_VERSION: ${{ matrix.server }}
+          MAKE_TARGET: ${{ matrix.target }}
+          # Only the secured-server suites, which run in make test, use this feature key; the others use
+          # the evaluation key in the Enterprise Edition image.
+          FEATKEY: ${{ matrix.target == 'test' && secrets.FEAT_KEY_B64 || '' }}
+        run: make "$MAKE_TARGET"
