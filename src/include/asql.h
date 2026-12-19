@@ -88,8 +88,8 @@ typedef struct asql_sa_config {
 	// An error that stops aql even inside an include directory: a file there that can be read but doesn't load
 	// whole, an [include] that names a file or directory that can't be read, or too many config files.
 	bool load_stopped;
-	// A file in an include directory was skipped: it couldn't be read, or wasn't a regular file. It may have held
-	// this section, so secrets aren't fetched.
+	// A config file was skipped: a default file or a file in an include directory that couldn't be read, or a file
+	// in an include directory that wasn't a regular file. It may have held this section, so secrets aren't fetched.
 	bool skipped;
 	// The first such file, for the message. NULL if out of memory.
 	char* skipped_file;
@@ -121,7 +121,7 @@ typedef struct asql_base_config {
 	int socket_timeout_ms;
 	char* lua_userpath;
 	char* auth_mode;
-	// A config file in an include directory was skipped: it couldn't be read, or wasn't a regular file.
+	// A config file was skipped, as sa.skipped records.
 	bool files_skipped;
 	// Stop when a config file was skipped (--fail-on-skipped, or fail-on-skipped in [aql]).
 	bool fail_on_skipped;

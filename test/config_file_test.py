@@ -18,7 +18,7 @@ from parameterized import parameterized
 
 import utils
 from password_source_test import CONNECT_FAILED, UNREACHABLE
-from secret_agent_test import agent_response, fake_agent, write
+from secret_agent_test import agent_response, closed_port, fake_agent, write
 
 SECRET_PASSWORD = ["-U", "admin", "-P", "secrets:aql:pw"]
 CA_FILE_MAX = 1024 * 1024
@@ -192,12 +192,64 @@ class ConfigFileTest(unittest.TestCase):
             "A file that --config-file, --only-config-file or [include] file names must be\n"
             "read and parsed, and a directory that [include] directory names must be\n"
             "opened, or aql stops. That holds wherever the [include] is, in a default\n"
-            "configuration file too. A file in an include directory, or in a directory in\n"
-            "it, that can be read must load whole too: a parse error, a value aql refuses\n"
-            "or a key it doesn't know stops aql. One that can't be read or isn't a regular\n"
-            "file is skipped, as is a directory in it that can't be opened, and then\n",
+            "configuration file too. Any other file that can be read, a default\n"
+            "configuration file or a file in an include directory or in a directory in\n"
+            "it, must load whole too: a parse error, a value aql refuses or a key it\n"
+            "doesn't know stops aql. A default configuration file that isn't there is\n"
+            "passed over. One that can't be read is skipped, as is a file in an include\n"
+            "directory that can't be read or isn't a regular file, and a directory in it\n"
+            "that can't be opened.",
             out,
         )
+
+    # A default config file that can't be read (TOOLS-4794).
+
+    def unreadable_home(self) -> tuple[str, str]:
+        home = self.home_with_default_file('[cluster]\ntls-enable = true\n')
+        path = os.path.join(home, ".aerospike", "astools.conf")
+        os.chmod(path, 0o000)
+        return home, path
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read any file")
+    def test_unreadable_default_file_is_a_skip(self):
+        """It was a warning, and aql went on as if nothing was missing."""
+        home, path = self.unreadable_home()
+        rc, out = self.run_aql([], home=home)
+
+        self.assertIn("Skipped config file {}: Permission denied\n".format(path), out)
+        self.assertNotIn("Warning: cannot read config file", out)
+        self.assertIn(CONNECT_FAILED, out)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read any file")
+    def test_unreadable_default_file_refuses_secrets(self):
+        """It may have held the agent's TLS settings, so no request is made, to an agent at a closed port either."""
+        home, path = self.unreadable_home()
+        rc, out = self.run_aql(SECRET_PASSWORD + ["--sa-address", "127.0.0.1", "--sa-port", str(closed_port())],
+                               home=home)
+
+        self.assertNotEqual(rc, 0)
+        self.assertIn(not_asking(path), out)
+        self.assertNotIn("secret agent request", out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read any file")
+    def test_unreadable_default_file_stops_with_fail_on_skipped(self):
+        home, path = self.unreadable_home()
+        rc, out = self.run_aql(["--fail-on-skipped"], home=home)
+
+        self.assertIn("Skipped config file {}: Permission denied\n".format(path), out)
+        self.assertEqual(rc, 255, out)
+        self.assertIn("Error: a config file was skipped, and fail-on-skipped is set\n", out)
+        self.assertNotIn(CONNECT_FAILED, out)
+
+    def test_missing_default_file_is_not_a_skip(self):
+        home = tempfile.mkdtemp(dir=self.dir)
+        rc, out = self.run_aql(["--fail-on-skipped"] + SECRET_PASSWORD
+                               + ["--sa-address", "127.0.0.1", "--sa-port", str(closed_port())], home=home)
+
+        self.assertNotIn("Skipped config file", out)
+        self.assertNotIn("not asking", out)
+        self.assertIn("secret agent request", out)
 
     # --fail-on-skipped (TOOLS-4794).
 
@@ -336,18 +388,19 @@ class ConfigFileTest(unittest.TestCase):
         out = utils.run_aql(["--options"]).stdout.decode()
 
         self.assertIn(
-            "'secrets:' passwords are refused: it may have held the [secret-agent]\n"
-            "section. aql goes on without a skipped file's settings: TLS settings in it are\n"
-            "lost, and aql connects without TLS. Name such a file with [include] file,\n"
-            "which must load, or set fail-on-skipped.\n",
+            "that can't be opened. After a skip, 'secrets:' passwords are refused: the file\n"
+            "may have held the [secret-agent] section. aql goes on without a skipped file's\n"
+            "settings: TLS settings in it are lost, and aql connects without TLS. Name a\n"
+            "file that must load with [include] file, or set fail-on-skipped.\n",
             out,
         )
         self.assertIn(
             " --fail-on-skipped    Stop, before a password is read or aql connects, when a\n"
-            "                      file in an include directory was skipped: it couldn't\n"
-            "                      be read, or wasn't a regular file. Takes no value.\n"
-            "                      In a config file: fail-on-skipped = true, in [aql].\n"
-            "                      Default: false\n",
+            "                      config file was skipped: a default file, or one in an\n"
+            "                      include directory, that couldn't be read, or one in an\n"
+            "                      include directory that wasn't a regular file. Takes no\n"
+            "                      value. In a config file: fail-on-skipped = true, in\n"
+            "                      [aql]. Default: false\n",
             out,
         )
 

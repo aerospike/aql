@@ -368,10 +368,11 @@ print_config_file_option()
                     "                      Default: 32 at a terminal, otherwise 0. A pseudo-terminal,\n"
                     "                      as under ssh -t or docker exec -t, is a terminal.\n");
 	fprintf(stdout, " --fail-on-skipped    Stop, before a password is read or aql connects, when a\n"
-                    "                      file in an include directory was skipped: it couldn't\n"
-                    "                      be read, or wasn't a regular file. Takes no value.\n"
-                    "                      In a config file: fail-on-skipped = true, in [aql].\n"
-                    "                      Default: false\n");
+                    "                      config file was skipped: a default file, or one in an\n"
+                    "                      include directory, that couldn't be read, or one in an\n"
+                    "                      include directory that wasn't a regular file. Takes no\n"
+                    "                      value. In a config file: fail-on-skipped = true, in\n"
+                    "                      [aql]. Default: false\n");
 	fprintf(stdout, " -T, --timeout=ms     Set the timeout (ms) for commands. Default: 1000\n");
 	fprintf(stdout, " --socket-timeout=ms  Set the socket idle timeout (ms) for commands.\n");
 	fprintf(stdout, "                      Default: same as C client\n");
@@ -441,14 +442,16 @@ print_config_help(int argc, char* argv[])
 	fprintf(stdout, "A file that --config-file, --only-config-file or [include] file names must be\n");
 	fprintf(stdout, "read and parsed, and a directory that [include] directory names must be\n");
 	fprintf(stdout, "opened, or aql stops. That holds wherever the [include] is, in a default\n");
-	fprintf(stdout, "configuration file too. A file in an include directory, or in a directory in\n");
-	fprintf(stdout, "it, that can be read must load whole too: a parse error, a value aql refuses\n");
-	fprintf(stdout, "or a key it doesn't know stops aql. One that can't be read or isn't a regular\n");
-	fprintf(stdout, "file is skipped, as is a directory in it that can't be opened, and then\n");
-	fprintf(stdout, "'secrets:' passwords are refused: it may have held the [secret-agent]\n");
-	fprintf(stdout, "section. aql goes on without a skipped file's settings: TLS settings in it are\n");
-	fprintf(stdout, "lost, and aql connects without TLS. Name such a file with [include] file,\n");
-	fprintf(stdout, "which must load, or set fail-on-skipped.\n");
+	fprintf(stdout, "configuration file too. Any other file that can be read, a default\n");
+	fprintf(stdout, "configuration file or a file in an include directory or in a directory in\n");
+	fprintf(stdout, "it, must load whole too: a parse error, a value aql refuses or a key it\n");
+	fprintf(stdout, "doesn't know stops aql. A default configuration file that isn't there is\n");
+	fprintf(stdout, "passed over. One that can't be read is skipped, as is a file in an include\n");
+	fprintf(stdout, "directory that can't be read or isn't a regular file, and a directory in it\n");
+	fprintf(stdout, "that can't be opened. After a skip, 'secrets:' passwords are refused: the file\n");
+	fprintf(stdout, "may have held the [secret-agent] section. aql goes on without a skipped file's\n");
+	fprintf(stdout, "settings: TLS settings in it are lost, and aql connects without TLS. Name a\n");
+	fprintf(stdout, "file that must load with [include] file, or set fail-on-skipped.\n");
 	fprintf(stdout, "\n\n");
 }
 
@@ -1923,16 +1926,18 @@ config_include(toml_table_t* conftab, asql_config* c, const char* instance, int 
 }
 
 // Reports a config file that can't be opened, and returns whether aql goes on without it. A default file needn't
-// exist, and one that can't be read is passed over, so that a /etc/aerospike/astools.conf only root can read
-// doesn't stop other users. A file that was named must be read: it may set the cluster, the user or the Secret
-// Agent's CA file. That holds for a file an [include] names inside an include directory too.
+// exist. One that exists but can't be read is a skip, as a file in an include directory that can't be read is, so
+// that a /etc/aerospike/astools.conf only root can read doesn't stop other users, but refuses secrets: passwords
+// and stops aql with fail-on-skipped: it may have held the Secret Agent's or the cluster's TLS settings. A file
+// that was named must be read: it may set the cluster, the user or the Secret Agent's CA file. That holds for a
+// file an [include] names inside an include directory too.
 static bool
 config_open_failed(asql_config* c, const char* fname, conf_file_kind kind, int err)
 {
 	switch (kind) {
 		case CONF_DEFAULT:
 			if (err != ENOENT) {
-				fprintf(stderr, "Warning: cannot read config file %s: %s\n", fname, strerror(err));
+				config_skipped(c, fname, strerror(err));
 			}
 			return true;
 
