@@ -391,7 +391,9 @@ class ConfigFileTest(unittest.TestCase):
             "that can't be opened. After a skip, 'secrets:' passwords are refused: the file\n"
             "may have held the [secret-agent] section. aql goes on without a skipped file's\n"
             "settings: TLS settings in it are lost, and aql connects without TLS. Name a\n"
-            "file that must load with [include] file, or set fail-on-skipped.\n",
+            "file that must load with [include] file, or set fail-on-skipped. An include\n"
+            "directory's files are read in the order of their paths, sorted byte by byte:\n"
+            "where two set the same key, the one whose path sorts last wins.\n",
             out,
         )
         self.assertIn(
@@ -606,6 +608,47 @@ class ConfigFileTest(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("Error: more than 1000 config files, through includes\n", out)
         self.assertNotIn(CONNECT_FAILED, out)
+
+    def connect_output(self, directory: str) -> str:
+        """aql's output when it connects with the host and port the config files alone set."""
+        config = self.config('[cluster]\nhost = "127.0.0.1"\n[include]\ndirectory = "{}"\n'.format(directory))
+        out = utils.run_aql(["--only-config-file", config, "-c", "show namespaces"], timeout=30,
+                            env=dict(os.environ, HOME=self.home))
+        return utils.output(out)
+
+    @staticmethod
+    def two_closed_ports() -> tuple[int, int]:
+        first = closed_port()
+        second = closed_port()
+
+        while second == first:
+            second = closed_port()
+
+        return first, second
+
+    def test_files_in_an_include_directory_are_read_in_sorted_order(self):
+        """The last file to set a key wins, so the order matters. aql read them in readdir() order, the file
+        system's: on APFS, 90-local.conf came before 10-defaults.conf, so the defaults won. They're read sorted
+        now, as asadm reads them (TOOLS-4794). 20 files, so readdir() order is unlikely to be sorted."""
+        other, last = self.two_closed_ports()
+        files = {"{:02}-site.conf".format(i): "[cluster]\nport = {}\n".format(other) for i in range(19)}
+        files["90-local.conf"] = "[cluster]\nport = {}\n".format(last)
+        out = self.connect_output(self.include_directory(files))
+
+        self.assertIn("127.0.0.1:{}".format(last), out)
+        self.assertNotIn("127.0.0.1:{}".format(other), out)
+
+    def test_a_file_sorts_before_a_directory_its_name_extends(self):
+        """Sorted by path, as asadm sorts them: a.conf before a/x.conf, as "." sorts before "/". Sorting names
+        alone would put the directory a first (TOOLS-4794)."""
+        first, last = self.two_closed_ports()
+        directory = self.include_directory({"a.conf": "[cluster]\nport = {}\n".format(first)})
+        os.mkdir(os.path.join(directory, "a"))
+        write(os.path.join(directory, "a", "x.conf"), "[cluster]\nport = {}\n".format(last))
+        out = self.connect_output(directory)
+
+        self.assertIn("127.0.0.1:{}".format(last), out)
+        self.assertNotIn("127.0.0.1:{}".format(first), out)
 
     def test_value_of_the_wrong_type_in_an_include_directory_stops(self):
         """config_str() cleared the password before it read the new value, so `password = 5` left it NULL, the file

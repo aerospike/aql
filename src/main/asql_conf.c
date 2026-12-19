@@ -451,7 +451,9 @@ print_config_help(int argc, char* argv[])
 	fprintf(stdout, "that can't be opened. After a skip, 'secrets:' passwords are refused: the file\n");
 	fprintf(stdout, "may have held the [secret-agent] section. aql goes on without a skipped file's\n");
 	fprintf(stdout, "settings: TLS settings in it are lost, and aql connects without TLS. Name a\n");
-	fprintf(stdout, "file that must load with [include] file, or set fail-on-skipped.\n");
+	fprintf(stdout, "file that must load with [include] file, or set fail-on-skipped. An include\n");
+	fprintf(stdout, "directory's files are read in the order of their paths, sorted byte by byte:\n");
+	fprintf(stdout, "where two set the same key, the one whose path sorts last wins.\n");
 	fprintf(stdout, "\n\n");
 }
 
@@ -1764,13 +1766,123 @@ is_dev_null(const struct stat* st)
 	return S_ISCHR(st->st_mode) && stat("/dev/null", &null_st) == 0 && st->st_rdev == null_st.st_rdev;
 }
 
+// An entry of an include directory, with what stat() said of it.
+typedef struct dir_entry_s {
+	char* path;
+	const char* name; // in path
+	struct stat st;
+	int err; // from lstat(), or from stat() through a link; 0 if both worked
+} dir_entry;
+
+// Compares two entries of a directory as asadm sorts the files it reads, by their paths, byte by byte: a directory
+// compares as its name and a "/", so the files in it sort where their paths do ("a.conf" before "a/x.conf"). Names
+// in a directory differ and hold no "/", so two entries never compare equal.
+static int
+dir_entry_cmp(const void* a, const void* b)
+{
+	const dir_entry* x = a;
+	const dir_entry* y = b;
+	const unsigned char* p = (const unsigned char*)x->name;
+	const unsigned char* q = (const unsigned char*)y->name;
+
+	while (*p != 0 && *p == *q) {
+		p++;
+		q++;
+	}
+
+	int cx = *p != 0 ? *p : (x->err == 0 && S_ISDIR(x->st.st_mode) ? '/' : 0);
+	int cy = *q != 0 ? *q : (y->err == 0 && S_ISDIR(y->st.st_mode) ? '/' : 0);
+	return (cx > cy) - (cx < cy);
+}
+
+static void
+dir_entries_free(dir_entry* entries, size_t count)
+{
+	for (size_t i = 0; i < count; i++) {
+		free(entries[i].path);
+	}
+	free(entries);
+}
+
+// The entries of a directory, without "." and "..", and stat()ed: a link is followed, to a file or to a directory,
+// as in a Kubernetes ConfigMap mount ("..data -> ..<timestamp>"). Returns false, with *err set, on a read error
+// (errno), on more than CONF_FILES_MAX entries (E2BIG) or out of memory (ENOMEM).
+static bool
+dir_entries_read(DIR* dp, const char* dirname, dir_entry** out, size_t* out_count, int* err)
+{
+	dir_entry* entries = NULL;
+	size_t count = 0;
+	size_t cap = 0;
+	struct dirent* entry;
+
+	// readdir() returns NULL at the end and on an error, which only errno tells apart. The loop's continues skip
+	// anything at the end of its body, so errno is reset in its condition.
+	while ((errno = 0, (entry = readdir(dp)) != NULL)) {
+		if (strcmp(".", entry->d_name) == 0 || strcmp("..", entry->d_name) == 0) {
+			continue;
+		}
+
+		if (count == CONF_FILES_MAX) {
+			dir_entries_free(entries, count);
+			*err = E2BIG;
+			return false;
+		}
+
+		if (count == cap) {
+			size_t new_cap = cap ? cap * 2 : 16;
+			dir_entry* grown = realloc(entries, new_cap * sizeof(dir_entry));
+
+			if (grown == NULL) {
+				dir_entries_free(entries, count);
+				*err = ENOMEM;
+				return false;
+			}
+
+			entries = grown;
+			cap = new_cap;
+		}
+
+		size_t len = strlen(dirname) + 1 + strlen(entry->d_name) + 1;
+		char* path = malloc(len);
+
+		if (path == NULL) {
+			dir_entries_free(entries, count);
+			*err = ENOMEM;
+			return false;
+		}
+
+		snprintf(path, len, "%s/%s", dirname, entry->d_name);
+
+		dir_entry* e = &entries[count++];
+		e->path = path;
+		e->name = path + strlen(dirname) + 1;
+		e->err = 0;
+
+		if (lstat(path, &e->st) != 0 || (S_ISLNK(e->st.st_mode) && stat(path, &e->st) != 0)) {
+			e->err = errno;
+		}
+	}
+
+	if (errno != 0) {
+		*err = errno;
+		dir_entries_free(entries, count);
+		return false;
+	}
+
+	*out = entries;
+	*out_count = count;
+	return true;
+}
+
 // named is true for the directory an [include] names, and false for a directory found in one, whose failure is a
-// skip: a root-only lost+found, or a Kubernetes "..<timestamp>" directory replaced while it's read.
+// skip: a root-only lost+found, or a Kubernetes "..<timestamp>" directory replaced while it's read. Its entries
+// are read in the order asadm reads them, sorted by path, so the last file to set a key is the same on every
+// machine. readdir() order is the file system's: "90-local.conf" came before "10-defaults.conf" on APFS, so the
+// defaults won (TOOLS-4794).
 static bool
 config_from_dir(asql_config* c, const char* instance, const char* dirname, int level, bool named)
 {
 	DIR* dp;
-	struct dirent* entry;
 
 	if ((dp = opendir(dirname)) == NULL) {
 		fprintf(stderr, "Failed to open directory %s: %s\n", dirname, strerror(errno));
@@ -1805,46 +1917,59 @@ config_from_dir(asql_config* c, const char* instance, const char* dirname, int l
 		return true;
 	}
 
-	// readdir() returns NULL at the end and on an error, which only errno tells apart. The loop's continues skip
-	// anything at the end of its body, so errno is reset in its condition.
-	while ((errno = 0, (entry = readdir(dp)) != NULL)) {
+	dir_entry* entries = NULL;
+	size_t count = 0;
+	int read_err = 0;
+	bool listed = dir_entries_read(dp, dirname, &entries, &count, &read_err);
+	closedir(dp);
 
-		if (strcmp(".", entry->d_name) == 0
-				|| strcmp("..", entry->d_name) == 0) {
-			continue;
+	if (! listed) {
+		if (read_err == E2BIG) {
+			fprintf(stderr, "Error: more than %d config files, through includes\n", CONF_FILES_MAX);
+			c->base.sa.load_stopped = true;
+			return false;
 		}
 
-		char path[strlen(dirname) + 1 + strlen(entry->d_name) + 1];
-		snprintf(path, sizeof(path), "%s/%s", dirname, entry->d_name);
-
-		struct stat statbuf;
-
-		if (lstat(path, &statbuf) != 0) {
-			config_skipped(c, path, strerror(errno));
-			continue;
+		if (read_err == ENOMEM) {
+			config_skipped(c, dirname, "out of memory");
+			return true;
 		}
 
-		// A link is followed, to a file or to a directory, as in a Kubernetes ConfigMap mount
-		// ("..data -> ..<timestamp>"). A directory is read once, so a link loop ends.
-		if (S_ISLNK(statbuf.st_mode) && stat(path, &statbuf) != 0) {
-			config_skipped(c, path, strerror(errno));
+		// None of its files is read, rather than those before the error.
+		fprintf(stderr, "Failed to read directory %s: %s\n", dirname, strerror(read_err));
+
+		if (named) {
+			c->base.sa.load_stopped = true;
+		}
+		return false;
+	}
+
+	qsort(entries, count, sizeof(dir_entry), dir_entry_cmp);
+
+	for (size_t i = 0; i < count; i++) {
+		const char* path = entries[i].path;
+		const struct stat* st = &entries[i].st;
+
+		if (entries[i].err != 0) {
+			config_skipped(c, path, strerror(entries[i].err));
 			continue;
 		}
 
 		bool loaded = true;
 
-		if (S_ISDIR(statbuf.st_mode)) {
+		// A directory is read once, so a link loop ends.
+		if (S_ISDIR(st->st_mode)) {
 			loaded = config_from_dir(c, instance, path, level, false);
-		} else if (S_ISREG(statbuf.st_mode)) {
+		} else if (S_ISREG(st->st_mode)) {
 			loaded = config_from_file(c, instance, path, level, CONF_IN_DIR);
-		} else if (! is_dev_null(&statbuf)) {
+		} else if (! is_dev_null(st)) {
 			// A FIFO, socket or device isn't read, and may have been meant to hold settings.
 			config_skipped(c, path, "not a regular file");
 		}
 
 		if (! loaded) {
 			if (c->base.sa.load_stopped) {
-				closedir(dp);
+				dir_entries_free(entries, count);
 				return false;
 			}
 
@@ -1853,19 +1978,7 @@ config_from_dir(asql_config* c, const char* instance, const char* dirname, int l
 		}
 	}
 
-	// Files past a read error weren't read.
-	int read_errno = errno;
-	closedir(dp);
-
-	if (read_errno != 0) {
-		fprintf(stderr, "Failed to read directory %s: %s\n", dirname, strerror(read_errno));
-
-		if (named) {
-			c->base.sa.load_stopped = true;
-		}
-		return false;
-	}
-
+	dir_entries_free(entries, count);
 	return true;
 }
 
