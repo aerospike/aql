@@ -19,6 +19,11 @@
 // Includes.
 //
 
+#include <ctype.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include <citrusleaf/cf_b64.h>
 #include <citrusleaf/cf_digest.h>
 
@@ -40,15 +45,18 @@
 typedef struct json_print_data_s {
 	int indent;
 	bool indented; /// This line was already indented
+	bool in_string; /// Between a string's quotes
 } json_print_data;
 
 typedef struct each_bin_data_s {
 	json_t* obj;
 } each_bin_data;
 
-// A map's entries as a JSON object, until two keys get the same name.
+// A map's entries, both as a JSON object, until two keys get the same name, and as an array of [key, value]
+// pairs. Each value is converted once and shared by both.
 typedef struct map_json_s {
 	json_t* obj;
+	json_t* pairs;
 	bool collided;
 } map_json;
 
@@ -69,16 +77,13 @@ static json_t* val_to_json_t(const as_val* val);
 
 static char* key_name(const as_val* key);
 static bool add_named_entry(map_json* data, const as_val* key, const as_val* val);
-static json_t* pair_to_json_t(const as_val* key, const as_val* val);
 static json_t* map_to_json_t(const as_map* map);
 static json_t* pairs_to_json_t(as_list* list);
 
 static bool each_bin(const char* name, const as_val* val, void* udata);
 static bool each_map_entry(const as_val* key, const as_val* val, void* udata);
-static bool each_map_entry_as_pair(const as_val* key, const as_val* val, void* udata);
 static bool each_list_entry_as_val(as_val* val, void* udata);
 static bool each_list_entry_as_pair(as_val* val, void* udata);
-static bool each_list_entry_as_json_pair(as_val* val, void* udata);
 
 static int json_print_callback(const char* buffer, size_t size, void* udata);
 static void json_print_obj(json_t* obj, int indent);
@@ -152,8 +157,9 @@ json_obj_add_as_record(json_t* obj, as_record* rec, bool metadata, bool no_bins)
 			as_bytes b;
 			as_bytes_init_wrap(&b, rec->key.digest.value,
 					CF_DIGEST_KEY_SZ, false);
-			json_object_set_new(obj, "digest",
-					json_string(removespaces(as_val_tostring(&b))));
+			char* digest = removespaces(as_val_tostring(&b));
+			json_object_set_new(obj, "digest", json_string(digest));
+			free(digest);
 		}
 	}
 
@@ -258,17 +264,13 @@ as_json_arg(char* arg, asql_value_type_t vtype)
 		// Let asql deal with base type. JSON only to pass nested types
 		return NULL;
 	}
-	else if ((ASQL_VALUE_TYPE_LIST == vtype) && !json_is_array(root)) {
-		return NULL;
-	}
-	else if ((ASQL_VALUE_TYPE_MAP == vtype) && !json_is_object(root)) {
-		return NULL;
-	}
-	else {
+
+	if (! ((ASQL_VALUE_TYPE_LIST == vtype) && !json_is_array(root)) &&
+			! ((ASQL_VALUE_TYPE_MAP == vtype) && !json_is_object(root))) {
 		val = json_to_val(root);
-		json_decref(root);
 	}
 
+	json_decref(root);
 	return val;
 }
 
@@ -368,10 +370,45 @@ json_to_val(json_t* j)
 	return (as_val*) NULL; //&as_nil;
 }
 
-static int
-json_print_callback(const char* buffer, size_t size, void* udata)
+// The shortest text that reads back as the same double, as 0.1 rather than jansson's 0.10000000000000001, in
+// jansson's style otherwise: with a "." or an exponent, so it reads back as a real, as 100.0, with a value from 1
+// to 1e17 written in full, and an exponent without a "+" or leading zeros, as 1e-5 and 1e17.
+static void
+json_double_text(char* buf, size_t size, double value)
 {
-	json_print_data* data = (json_print_data*)udata;
+	asql_number_text(buf, size, value, AS_VECTOR_ELEMENT_TYPE_FLOAT64);
+
+	size_t len = strlen(buf);
+
+	if (strpbrk(buf, ".e") == NULL && len + 2 < size) {
+		memcpy(buf + len, ".0", 3);
+	}
+
+	char* e = strchr(buf, 'e');
+
+	if (e != NULL) {
+		char* exp = e + 1;
+		char* from = exp;
+
+		if (*from == '+') {
+			from++;
+		}
+		else if (*from == '-') {
+			exp++;
+			from++;
+		}
+
+		while (*from == '0' && from[1] != 0) {
+			from++;
+		}
+
+		memmove(exp, from, strlen(from) + 1);
+	}
+}
+
+static void
+json_print_chars(json_print_data* data, const char* buffer, size_t size)
+{
 	for (size_t i = 0; i < size; i++) {
 		if (!data->indented) {
 			print_indent(data->indent);
@@ -382,13 +419,41 @@ json_print_callback(const char* buffer, size_t size, void* udata)
 			data->indented = false;
 		}
 	}
+}
+
+// Prints what jansson writes, with each real number in its shortest text (json_double_text). jansson writes a
+// real in one call, as %.17g with a "." or an exponent, and a string's quotes each in a call of their own: a
+// quote inside a string is escaped, so a lone quote starts or ends one. Outside a string, text that starts with
+// a digit or "-" is a number, and one with a "." or an exponent is a real. A string's text, such as "0.5", is
+// written as it is.
+static int
+json_print_callback(const char* buffer, size_t size, void* udata)
+{
+	json_print_data* data = (json_print_data*)udata;
+
+	if (size == 1 && buffer[0] == '"') {
+		data->in_string = ! data->in_string;
+	}
+	else if (! data->in_string && size > 0 && size < 64 && (isdigit((unsigned char)buffer[0]) || buffer[0] == '-')
+			&& (memchr(buffer, '.', size) != NULL || memchr(buffer, 'e', size) != NULL)) {
+		char text[64];
+		memcpy(text, buffer, size);
+		text[size] = 0;
+
+		char num[64];
+		json_double_text(num, sizeof(num), strtod(text, NULL));
+		json_print_chars(data, num, strlen(num));
+		return 0;
+	}
+
+	json_print_chars(data, buffer, size);
 	return 0;
 }
 
 static void
 json_print_obj(json_t* obj, int indent)
 {
-	json_print_data data = { .indent = indent, .indented = false };
+	json_print_data data = { .indent = indent, .indented = false, .in_string = false };
 	json_dump_callback(obj, json_print_callback, &data,
 	JSON_INDENT(2) | JSON_PRESERVE_ORDER);
 }
@@ -400,13 +465,25 @@ each_bin(const char* name, const as_val* val, void* udata)
 		return false;
 	}
 	each_bin_data* data = (each_bin_data*)udata;
-	json_obj_add_as_val(data->obj, name, val);
+
+	// A bin named PK is \PK, apart from the record's key, and one named $blob is \$blob, apart from
+	// {"$blob": ...}.
+	char* shown = asql_shown_name(name, true, true);
+
+	if (shown == NULL) {
+		return false;
+	}
+
+	json_obj_add_as_val(data->obj, shown, val);
+	free(shown);
 	return true;
 }
 
 // The name a map key gets in a JSON object, which the caller frees. JSON names are strings, so a string key is
-// used as it is, and any other key as aql prints it: an integer in decimal, bytes in hex as aql prints a bytes
-// value, and so on. NULL if out of memory.
+// used as it is, and any other key by its text: an integer in decimal, a blob as BLOB(<hex>) with every byte
+// whatever BLOB_LIMIT is, an HLL or vector as aql shows one, and so on. A string key that starts with $ gets a
+// backslash in front, as \$blob, apart from aql's {"$blob": ...} forms, and one that starts with a backslash
+// gets another. NULL if out of memory.
 static char*
 key_name(const as_val* key)
 {
@@ -416,10 +493,10 @@ key_name(const as_val* key)
 
 	if (as_val_type(key) == AS_STRING) {
 		const char* str = as_string_get((as_string*)key);
-		return strdup(str ? str : "");
+		return asql_shown_name(str ? str : "", false, true);
 	}
 
-	// Every byte, as BLOB(0001ABFF), so a blob key can't be named as a string key is.
+	// Every byte, so two blob keys never get the same name. A string key such as "BLOB(07)" still can.
 	if (as_val_type(key) == AS_BYTES) {
 		return asql_bytes_str((const as_bytes*)key, 0, true);
 	}
@@ -427,31 +504,47 @@ key_name(const as_val* key)
 	return as_val_tostring(key);
 }
 
-// Adds an entry under its key's name. False if another key already has that name, such as 7 and "7".
+// Adds an entry to both forms, converting its value once. The object stops taking entries once two keys get the
+// same name, such as 7 and "7". A value that has no JSON form, such as a NaN double, is left out of both, and a
+// pair then holds only its key.
 static bool
 add_named_entry(map_json* data, const as_val* key, const as_val* val)
 {
-	char* name = key_name(key);
-
-	if (name == NULL || json_object_get(data->obj, name) != NULL) {
-		free(name);
-		data->collided = true;
-		return false;
-	}
-
-	json_object_set_new(data->obj, name, val_to_json_t(val));
-	free(name);
-	return true;
-}
-
-static json_t*
-pair_to_json_t(const as_val* key, const as_val* val)
-{
+	json_t* value = val_to_json_t(val);
 	json_t* pair = json_array();
 
 	json_array_append_new(pair, val_to_json_t(key));
-	json_array_append_new(pair, val_to_json_t(val));
-	return pair;
+	json_array_append(pair, value);
+	json_array_append_new(data->pairs, pair);
+
+	if (! data->collided) {
+		char* name = key_name(key);
+
+		if (name == NULL || json_object_get(data->obj, name) != NULL) {
+			data->collided = true;
+		}
+		else {
+			json_object_set(data->obj, name, value);
+		}
+
+		free(name);
+	}
+
+	json_decref(value);
+	return true;
+}
+
+// The object, if no two keys got the same name, or else the pairs, which keep both.
+static json_t*
+map_json_result(map_json* data)
+{
+	if (data->collided) {
+		json_decref(data->obj);
+		return data->pairs;
+	}
+
+	json_decref(data->pairs);
+	return data->obj;
 }
 
 // A map as a JSON object, with each key named by key_name(). If two keys get the same name, the map is an array
@@ -459,20 +552,10 @@ pair_to_json_t(const as_val* key, const as_val* val)
 static json_t*
 map_to_json_t(const as_map* map)
 {
-	map_json data = { .obj = json_object(), .collided = false };
+	map_json data = { .obj = json_object(), .pairs = json_array(), .collided = false };
 
 	as_map_foreach(map, each_map_entry, &data);
-
-	if (! data.collided) {
-		return data.obj;
-	}
-
-	json_decref(data.obj);
-
-	json_t* pairs = json_array();
-
-	as_map_foreach(map, each_map_entry_as_pair, pairs);
-	return pairs;
+	return map_json_result(&data);
 }
 
 // A list of as_pairs, such as info output, as a JSON object, or as an array of [key, value] pairs if two keys
@@ -480,20 +563,10 @@ map_to_json_t(const as_map* map)
 static json_t*
 pairs_to_json_t(as_list* list)
 {
-	map_json data = { .obj = json_object(), .collided = false };
+	map_json data = { .obj = json_object(), .pairs = json_array(), .collided = false };
 
 	as_list_foreach(list, each_list_entry_as_pair, &data);
-
-	if (! data.collided) {
-		return data.obj;
-	}
-
-	json_decref(data.obj);
-
-	json_t* pairs = json_array();
-
-	as_list_foreach(list, each_list_entry_as_json_pair, pairs);
-	return pairs;
+	return map_json_result(&data);
 }
 
 static bool
@@ -502,23 +575,31 @@ each_map_entry(const as_val* key, const as_val* val, void* udata)
 	return add_named_entry((map_json*)udata, key, val);
 }
 
-static bool
-each_map_entry_as_pair(const as_val* key, const as_val* val, void* udata)
-{
-	json_array_append_new((json_t*)udata, pair_to_json_t(key, val));
-	return true;
-}
-
-// A vector as JSON: {"$vector": [<every value>], "type": "float32"}. An int32 is a JSON integer; a float is
-// the double that holds it exactly.
+// A vector as JSON: {"$vector": [<every value>], "type": "float32"}. An int32 is a JSON integer; a float is the
+// shortest number that reads back as the same value of its type, as table output shows it: 0.12 for the float32
+// nearest 0.12, rather than 0.11999999731779099, the double that holds it. NULL if a value has no JSON form, such
+// as a NaN or an infinity, which JSON can't hold: leaving it out would shift the values after it.
 static json_t*
 vector_to_json_t(const asql_vector* vec)
 {
 	json_t* values = json_array();
 
 	for (uint32_t i = 0; i < vec->dimensions; i++) {
-		json_array_append_new(values, vec->element_type == AS_VECTOR_ELEMENT_TYPE_INT32
-				? json_integer((json_int_t)vec->values[i]) : json_real(vec->values[i]));
+		json_t* value;
+
+		if (vec->element_type == AS_VECTOR_ELEMENT_TYPE_INT32) {
+			value = json_integer((json_int_t)vec->values[i]);
+		}
+		else {
+			char text[64];
+			asql_number_text(text, sizeof(text), vec->values[i], vec->element_type);
+			value = json_real(isfinite(vec->values[i]) ? strtod(text, NULL) : vec->values[i]);
+		}
+
+		if (json_array_append_new(values, value) != 0) {
+			json_decref(values);
+			return NULL;
+		}
 	}
 
 	json_t* obj = json_object();
@@ -528,8 +609,8 @@ vector_to_json_t(const asql_vector* vec)
 }
 
 // A blob as JSON: {"$blob": "<base64>"}, with a "type" for one a language serialized. A HyperLogLog is
-// {"$hll": "<base64>"}, and a vector {"$vector": [...]}, or a blob of type "vector" if it doesn't decode.
-// Every byte, whatever BLOB_LIMIT is.
+// {"$hll": "<base64>"}, and a vector {"$vector": [...]}, or a blob of type "vector" if it doesn't decode or a
+// value has no JSON form. Every byte, whatever BLOB_LIMIT is.
 static json_t*
 bytes_to_json_t(const as_bytes* bytes)
 {
@@ -539,7 +620,10 @@ bytes_to_json_t(const as_bytes* bytes)
 		if (asql_vector_decode(bytes, &vec)) {
 			json_t* obj = vector_to_json_t(&vec);
 			asql_vector_destroy(&vec);
-			return obj;
+
+			if (obj != NULL) {
+				return obj;
+			}
 		}
 	}
 
@@ -572,7 +656,7 @@ bytes_to_json_t(const as_bytes* bytes)
 static json_t*
 geojson_to_json_t(const as_geojson* geo)
 {
-	const char* text = as_geojson_get((as_geojson*)geo);
+	const char* text = as_geojson_get(geo);
 	json_t* value = text ? json_loads(text, JSON_DECODE_ANY, NULL) : NULL;
 
 	if (value == NULL) {
@@ -672,18 +756,6 @@ each_list_entry_as_pair(as_val* val, void* udata)
 	return add_named_entry((map_json*)udata, pair->_1, pair->_2);
 }
 
-static bool
-each_list_entry_as_json_pair(as_val* val, void* udata)
-{
-	as_pair* pair = as_pair_fromval(val);
-
-	if (pair != NULL) {
-		json_array_append_new((json_t*)udata, pair_to_json_t(pair->_1, pair->_2));
-	}
-
-	return true;
-}
-
 static void
 json_print_as_record(as_record* rec, int indent, bool metadata, bool no_bins)
 {
@@ -711,7 +783,7 @@ json_print_as_list(as_list* list, int indent)
 {
 	uint16_t size = as_list_size(list);
 	if (size > 0) {
-		// we assume as_list are lists of as_pairs so this is a json_object rather than json_array
+		// we assume as_list are lists of as_pairs: a JSON object, or an array of [key, value] pairs if two keys share a name
 		json_t* obj = pairs_to_json_t(list);
 		fprintf(stdout, "\n");
 		json_print_obj(obj, indent);

@@ -60,7 +60,8 @@ void
 predicting_parse_error(tokenizer* tknzr)
 {
 	if (!tknzr->tok) {
-		// Get last token
+		// Get last token, scanning the command again. The scan already open would be left behind.
+		yylex_destroy();
 		as_sql_lexer(tknzr->ocmd, &tknzr->tok, false);
 		char* tok = tknzr->tok;
 		while (!as_sql_lexer(0, &tknzr->tok, false)) {

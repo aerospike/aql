@@ -96,8 +96,11 @@ renderer* g_renderer = &table_renderer;
 
 static void do_single(asql_config* c, char* cmd);
 static void do_prompt(asql_config* c);
+static void read_cmd_history(void);
+static void write_cmd_history(void);
 
 static bool asql_init(asql_config* c);
+static bool asql_init_failed(asql_config* c, as_config* config);
 static void asql_shutdown(asql_config* c);
 static void sig_hdlr(int sig_num);
 static void sig_hdlr_init();
@@ -106,21 +109,19 @@ static bool client_log_cb(as_log_level level, const char* func, const char* file
 static bool password_has_source(const char* value);
 static bool password_literal_fits(const char* opt, const char* pw, size_t max_len);
 static void password_on_signal(int sig);
-static bool password_read_byte(char* c);
+static int password_read_byte(char* c, int* read_errno);
 static char* password_prompt(const char* opt, const char* prompt, size_t max_len, bool* cut_off);
 static void password_trim(char* pw);
 static bool read_password(const asql_sa_config* sa, const char* opt, char** ptr, size_t max_len, bool first_line);
 static void add_tls_host(asql_config* c, as_config* config);
 static bool validate_lua_userpath(void* in);
-static bool int_not_negative(void* in);
 
 //=========================================================
 // Inline and Macros.
 //
 
 #define ASQL_SET_OPTION_BOOL(var, name, help, val) {ASQL_SET_OPTION_TYPE_BOOL, offsetof(struct asql_config, var), name, help, .default_value=val}
-#define ASQL_SET_OPTION_INT(var, name, help, val) {ASQL_SET_OPTION_TYPE_INT, offsetof(struct asql_config, var), name, help, .default_value=val}
-#define ASQL_SET_OPTION_INT_CHECKED(var, name, help, val, fn) {ASQL_SET_OPTION_TYPE_INT, offsetof(struct asql_config, var), name, help, .default_value=val, .validate=fn}
+#define ASQL_SET_OPTION_INT(var, name, help, val, lo, hi) {ASQL_SET_OPTION_TYPE_INT, offsetof(struct asql_config, var), name, help, .default_value=val, .min=lo, .max=hi}
 #define ASQL_SET_OPTION_ENUM(var, name, map, val) {ASQL_SET_OPTION_TYPE_ENUM, offsetof(struct asql_config, var), name, .enum_map=map, .default_value=val}
 #define ASQL_SET_OPTION_STRING(var, name, help, val, fn) {ASQL_SET_OPTION_TYPE_STRING, offsetof(struct asql_config, var), name, help, .default_string=strdup(val), .validate=fn}
 
@@ -148,20 +149,27 @@ main(int argc, char** argv)
 		// C client thread pool size (negative value means use the default.)
 		ASQL_SET_OPTION_ENUM(base.outputmode, "OUTPUT", output_t_map, TABLE),
 		ASQL_SET_OPTION_BOOL(base.outputtypes, "OUTPUT_TYPES",	NULL, true),
-		// Table and raw output cut a blob short at a terminal, and show it whole to a script or pipe.
-		ASQL_SET_OPTION_INT_CHECKED(base.blob_limit, "BLOB_LIMIT", "bytes of a blob to show, 0 shows them all; 32 at a terminal, otherwise 0",
-				isatty(STDOUT_FILENO) ? 32 : 0, int_not_negative),
-		ASQL_SET_OPTION_INT(base.timeout_ms, "TIMEOUT", "time in ms", 1000),
-		ASQL_SET_OPTION_INT(base.socket_timeout_ms, "SOCKET_TIMEOUT", "time in ms", -1),
+		// Table and raw output cut a blob short at a terminal, a pseudo-terminal such as ssh -t's included, and
+		// show it whole to a script or pipe.
+		ASQL_SET_OPTION_INT(base.blob_limit, "BLOB_LIMIT",
+				"bytes of a blob or of a vector's values to show, 0 shows them all; 32 at a terminal, otherwise 0",
+				isatty(STDOUT_FILENO) ? 32 : 0, 0, INT_MAX),
+		// The C client keeps a timeout in a uint32, so a negative one would be a 49-day deadline.
+		ASQL_SET_OPTION_INT(base.timeout_ms, "TIMEOUT", "time in ms", 1000, 0, INT_MAX),
+		// -1, or any negative value, is the C client's default.
+		ASQL_SET_OPTION_INT(base.socket_timeout_ms, "SOCKET_TIMEOUT", "time in ms", -1, INT_MIN, INT_MAX),
 		ASQL_SET_OPTION_STRING(base.lua_userpath, "LUA_USERPATH", "<path>", "/opt/aerospike/usr/udf/lua",
 				validate_lua_userpath),
 
 		// Operation specific set options, not available at command line.
-		ASQL_SET_OPTION_INT(record_ttl_sec, "RECORD_TTL", "time in sec", 0),
+		// -1 never expires, -2 keeps the record's TTL and -3 takes the write policy's default TTL. The C client keeps the
+		// TTL in a uint32, so any other negative value would be a TTL of over 136 years.
+		ASQL_SET_OPTION_INT(record_ttl_sec, "RECORD_TTL", "time in sec", 0, -3, INT_MAX),
 		ASQL_SET_OPTION_BOOL(record_print_metadata, "RECORD_PRINT_METADATA", "prints record metadata", false),
 		ASQL_SET_OPTION_BOOL(key_send, "KEY_SEND", NULL, true),
 		ASQL_SET_OPTION_BOOL(durable_delete, "DURABLE_DELETE", NULL, false),
-		ASQL_SET_OPTION_INT(scan_records_per_second, "SCAN_RECORDS_PER_SECOND", "Limit returned records per second (rps) rate for each server", 0),
+		ASQL_SET_OPTION_INT(scan_records_per_second, "SCAN_RECORDS_PER_SECOND", "Limit returned records per second (rps) rate for each server", 0,
+				0, INT_MAX),
 		ASQL_SET_OPTION_BOOL(no_bins, "NO_BINS", "No bins as part of scan and query result", false),
 
 		{.offset=-1}
@@ -180,17 +188,22 @@ main(int argc, char** argv)
 	bool print_only = false;
 
 	if (! config_init(&conf, argc, argv, &cmd, &fname, &print_only)) {
+		option_free(asql_set_option_table);
+		config_free(&conf);
 		return -1;
 	}
 
 	if (print_only) {
 		// Already displayed required information like help and version
+		option_free(asql_set_option_table);
+		config_free(&conf);
 		return 0;
 	}
 
 	g_config = &conf;
 	
 	if (! asql_init(g_config)) {
+		option_free(asql_set_option_table);
 		config_free(&conf);
 		return -1;
 	}
@@ -207,6 +220,7 @@ main(int argc, char** argv)
 	}
 	else {
 		print_version();
+		read_cmd_history();
 		do_prompt(g_config);
 	}
 
@@ -237,12 +251,16 @@ history_path(char* path, size_t size)
 	return len >= 0 && (size_t)len < size;
 }
 
+// Only a session at the prompt reads and writes the history. A -c or -f run, or a signal before the prompt,
+// leaves the file as it is: rewriting it from an empty history would shorten it.
+static bool s_history_read = false;
+
 static void
 write_cmd_history()
 {
 	char hist_fname[PATH_MAX];
 
-	if (! history_path(hist_fname, sizeof(hist_fname))) {
+	if (! s_history_read || ! history_path(hist_fname, sizeof(hist_fname))) {
 		return;
 	}
 
@@ -263,6 +281,7 @@ read_cmd_history()
 
 	history_truncate_file(hist_fname, ASQL_HISTORY_MAXLINES);
 	read_history(hist_fname);
+	s_history_read = true;
 }
 
 static void
@@ -309,14 +328,14 @@ asql_init(asql_config* c)
 
 	// With --instance, no host is set unless its cluster section sets one.
 	if (! c->base.host) {
-		fprintf(stderr, "Error -1: Not able to connect any cluster with no host set\n");
-		return false;
+		fprintf(stderr, "Error -1: Not able to connect to any cluster: no host is set\n");
+		return asql_init_failed(c, &config);
 	}
 
 
 	if (! as_config_add_hosts(&config, c->base.host, c->base.port)) {
 		printf("Invalid host(s) %s\n", c->base.host);
-		return false;
+		return asql_init_failed(c, &config);
 	}
 
 	if (c->base.tls_name) {
@@ -328,33 +347,39 @@ asql_init(asql_config* c)
 	const char* password_opt = c->base.password_from_config ?
 			"password in config file" : "--password";
 
+	// PKI logs in with the client certificate. It sends no user and no password, and the client refuses a
+	// password with it, so neither is asked for or given to the client.
+	if (pki) {
+		password_free(c->base.password);
+		c->base.password = NULL;
+	}
 	// User name NULL means attempt to connect to 
 	// insecure cluster.
-	if (c->base.user) {
+	else if (c->base.user) {
 		// Prompt after first screen
 		if (strcmp(c->base.password, DEFAULTPASSWORD) == 0) {
 			free(c->base.password);
 			c->base.password = password_prompt(password_opt, "Enter Password: ", AS_PASSWORD_SIZE - 1, NULL);
 
 			if (c->base.password == NULL ||
-					(! pki && ! password_literal_fits(password_opt, c->base.password, AS_PASSWORD_SIZE - 1))) {
-				return false;
+					! password_literal_fits(password_opt, c->base.password, AS_PASSWORD_SIZE - 1)) {
+				return asql_init_failed(c, &config);
 			}
 		}
-		else if (! pki && ! read_password(&c->base.sa, password_opt, &c->base.password, AS_PASSWORD_SIZE - 1, false)) {
-			return false;
+		else if (! read_password(&c->base.sa, password_opt, &c->base.password, AS_PASSWORD_SIZE - 1, false)) {
+			return asql_init_failed(c, &config);
 		}
 
 		if (! as_config_set_user(&config, c->base.user, c->base.password)) {
 			printf("Invalid password for user name `%s`\n", c->base.user);
-			return false;
+			return asql_init_failed(c, &config);
 		}
 
 		// The client has its own copy now.
 		password_free(c->base.password);
 		c->base.password = NULL;
 	}
-	else if (! pki && password_has_source(c->base.password)) {
+	else if (password_has_source(c->base.password)) {
 		fprintf(stderr, "Warning: %s: ignored because no user is set\n", password_opt);
 	}
 
@@ -372,7 +397,7 @@ asql_init(asql_config* c)
 	if (c->base.auth_mode && ! as_auth_mode_from_string(&config.auth_mode, c->base.auth_mode)) {
 		fprintf(stderr, "Invalid authentication mode %s. Allowed values are INTERNAL / EXTERNAL / EXTERNAL_INSECURE / PKI\n",
 				c->base.auth_mode);
-		return false;
+		return asql_init_failed(c, &config);
 	}
 
 	if (c->base.tls.enable && c->base.tls.keyfile && c->base.tls.keyfile_pw) {
@@ -389,7 +414,7 @@ asql_init(asql_config* c)
 
 			if (c->base.tls.keyfile_pw == NULL || (cut_off && ! password_literal_fits(keyfile_pw_opt,
 					c->base.tls.keyfile_pw, TLS_KEYFILE_PASSWORD_MAX_LEN))) {
-				return false;
+				return asql_init_failed(c, &config);
 			}
 
 			sa = NULL;
@@ -398,37 +423,76 @@ asql_init(asql_config* c)
 		password_trim(c->base.tls.keyfile_pw);
 
 		if (! read_password(sa, keyfile_pw_opt, &c->base.tls.keyfile_pw, TLS_KEYFILE_PASSWORD_MAX_LEN, true)) {
-			return false;
+			return asql_init_failed(c, &config);
 		}
 	}
 
 	// Transfer ownership of all heap allocated
 	// TLS fields via shallow copy.
 	memcpy(&config.tls, &c->base.tls, sizeof(as_config_tls));
+	memset(&c->base.tls, 0, sizeof(as_config_tls));
 
-	aerospike_init(g_aerospike, &config);
-
-	// aerospike_init() copied it.
-	wipe(config.password, sizeof(config.password));
-
+	// Before aerospike_init(), whose log lines, such as about a client config file named by
+	// AEROSPIKE_CLIENT_CONFIG_URL, would be dropped otherwise.
 	verbose_set_log_level(c->base.verbose);
 
 	// Set a callback for all c-sdk outputs
 	// to be logged in stderr via a callback.
 	as_log_set_callback(client_log_cb);
 
+	aerospike_init(g_aerospike, &config);
+
+	// aerospike_init() copied it.
+	wipe(config.password, sizeof(config.password));
+
 	as_error err;
 
 	aerospike_connect(g_aerospike, &err);
 
+	// The cluster keeps what it needs to log in again, and the TLS context has read the key, so the client's
+	// copies of both passwords aren't read again.
+	wipe(g_aerospike->config.password, sizeof(g_aerospike->config.password));
+
+	if (g_aerospike->config_orig) {
+		wipe(g_aerospike->config_orig->password, sizeof(g_aerospike->config_orig->password));
+		g_aerospike->config_orig->tls.keyfile_pw = NULL;
+	}
+
+	char* keyfile_pw = g_aerospike->config.tls.keyfile_pw;
+	g_aerospike->config.tls.keyfile_pw = NULL;
+	password_free(keyfile_pw);
+
 	if (err.code != AEROSPIKE_OK) {
 		fprintf(stderr, "Error %d: %s\n", err.code, err.message);
+
+		// The client's message names its own setting.
+		if (strstr(err.message, "use_services_alternate") && c->base.use_services_alternate) {
+			fprintf(stderr, "Omit --services-alternate (services-alternate in the config file) to use the "
+					"nodes' access addresses.\n");
+		}
+
+		const char* client_config = getenv("AEROSPIKE_CLIENT_CONFIG_URL");
+
+		if (client_config && client_config[0]) {
+			fprintf(stderr, "The C client also read the client config file %s (AEROSPIKE_CLIENT_CONFIG_URL).\n",
+					client_config);
+		}
 		return false;
 	}
 
-	read_cmd_history();
-
 	return true;
+}
+
+// Wipes what asql_init() read of a password before it fails, and frees the client config, which aerospike_init()
+// hasn't taken yet.
+static bool
+asql_init_failed(asql_config* c, as_config* config)
+{
+	wipe(config->password, sizeof(config->password));
+	as_config_destroy(config);
+	password_free(c->base.tls.keyfile_pw);
+	c->base.tls.keyfile_pw = NULL;
+	return false;
 }
 
 static void
@@ -593,6 +657,10 @@ password_file(const char* opt, const char* path, size_t max_len, bool first_line
 		return NULL;
 	}
 
+	// stdio's own buffer would keep the file's text after fclose(): this one is wiped.
+	char iobuf[4096];
+	setvbuf(fh, iobuf, _IOFBF, sizeof(iobuf));
+
 	// Room for a trailing \r\n and one byte more, so an over-long value is
 	// caught without reading the rest of the file.
 	size_t cap = max_len + 3;
@@ -601,6 +669,7 @@ password_file(const char* opt, const char* path, size_t max_len, bool first_line
 	if (pw == NULL) {
 		fprintf(stderr, "%s: out of memory reading file %s\n", opt, path);
 		fclose(fh);
+		wipe(iobuf, sizeof(iobuf));
 		return NULL;
 	}
 
@@ -620,6 +689,7 @@ password_file(const char* opt, const char* path, size_t max_len, bool first_line
 	bool failed = ferror(fh) != 0;
 
 	fclose(fh);
+	wipe(iobuf, sizeof(iobuf));
 
 	if (failed) {
 		fprintf(stderr, "%s: cannot read file %s: %s\n", opt, path,
@@ -693,7 +763,7 @@ password_b64(const char* opt, const char* in, const char* what, const char* name
 		pw_len--;
 	}
 
-	// Past the value is the end of the base64, which password_free() wouldn't reach.
+	// The bytes past the decoded value still hold base64 text, and password_free() wipes only up to the first NUL.
 	wipe(pw + pw_len, size - pw_len);
 
 	if (pw_len == 0) {
@@ -771,9 +841,9 @@ password_secret(const asql_sa_config* sa, const char* opt, const char* path)
 {
 	// The agent's address or CA file may have been in that file, and without them the password could go to
 	// another agent, or without TLS.
-	if (sa->skipped_file) {
+	if (sa->skipped) {
 		fprintf(stderr, "%s: not asking the secret agent for %s, because config file %s was skipped\n", opt,
-				path, sa->skipped_file);
+				path, sa->skipped_file ? sa->skipped_file : "(out of memory)");
 		return NULL;
 	}
 
@@ -864,7 +934,8 @@ password_trim(char* pw)
 
 	memmove(pw, pw + start, len);
 
-	// Past the end is the end of the password before it moved, which password_free() wouldn't reach.
+	// The bytes past the new end still hold the tail of the untrimmed password, and password_free() wipes only up
+	// to the first NUL.
 	wipe(pw + len, total - len);
 }
 
@@ -874,21 +945,27 @@ password_on_signal(int sig)
 	s_password_signal = sig;
 }
 
-static bool
-password_read_byte(char* c)
+// 1 for a byte, 0 at the end of the input or on a signal, -1 on a read error, with *read_errno set.
+static int
+password_read_byte(char* c, int* read_errno)
 {
 	while (true) {
 		ssize_t n = read(STDIN_FILENO, c, 1);
 
 		if (n == 1) {
-			return true;
+			return 1;
 		}
 
 		if (n < 0 && errno == EINTR && s_password_signal == 0) {
 			continue;
 		}
 
-		return false;
+		if (n < 0 && errno != EINTR) {
+			*read_errno = errno;
+			return -1;
+		}
+
+		return 0;
 	}
 }
 
@@ -963,9 +1040,11 @@ password_prompt(const char* opt, const char* prompt, size_t max_len, bool* cut_o
 
 	size_t len = 0;
 	char c;
+	int read_errno = 0;
+	int rv = 0;
 
 	// One byte at a time, so the rest of stdin is left for the aql prompt.
-	while (len < cap && password_read_byte(&c)) {
+	while (len < cap && (rv = password_read_byte(&c, &read_errno)) == 1) {
 		pw[len++] = c;
 
 		if (c == '\n') {
@@ -974,7 +1053,7 @@ password_prompt(const char* opt, const char* prompt, size_t max_len, bool* cut_o
 	}
 
 	// A line that fills the bound is complete only if the input ends or the line does.
-	bool cut = len == cap && pw[len - 1] != '\n' && password_read_byte(&c) && c != '\n';
+	bool cut = len == cap && pw[len - 1] != '\n' && (rv = password_read_byte(&c, &read_errno)) == 1 && c != '\n';
 
 	pw[len] = 0;
 
@@ -988,11 +1067,19 @@ password_prompt(const char* opt, const char* prompt, size_t max_len, bool* cut_o
 			sigaction(signals[i], &saved_sa[i], NULL);
 		}
 
+		// The signal ends aql, so the bytes read are wiped first.
 		if (s_password_signal != 0) {
-			raise(s_password_signal);
 			wipe_free(pw, cap + 1);
+			raise(s_password_signal);
 			return NULL;
 		}
+	}
+
+	// Reported after the terminal is restored. A read error isn't taken as the end of an empty password.
+	if (rv < 0) {
+		fprintf(stderr, "%s: cannot read the password from stdin: %s\n", opt, strerror(read_errno));
+		wipe_free(pw, cap + 1);
+		return NULL;
 	}
 
 	if (memchr(pw, 0, len) != NULL) {
@@ -1009,6 +1096,13 @@ password_prompt(const char* opt, const char* prompt, size_t max_len, bool* cut_o
 		else if (len != 0 && pw[len - 1] == '\n') {
 			pw[len - 1] = 0;
 		}
+	}
+
+	// Every other password source refuses an empty password. Typed at a terminal, it stays allowed.
+	if (! typed && pw[0] == 0) {
+		fprintf(stderr, "%s: password from stdin is empty\n", opt);
+		wipe_free(pw, cap + 1);
+		return NULL;
 	}
 
 	if (cut_off != NULL) {
@@ -1111,8 +1205,3 @@ add_tls_host(asql_config* c, as_config* config) {
 }
 
 // Refuses a negative value for an int setting, such as BLOB_LIMIT.
-static bool
-int_not_negative(void* in)
-{
-	return *(int*)in >= 0;
-}

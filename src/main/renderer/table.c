@@ -53,6 +53,10 @@
 // Maximum number of columns.
 #define TABLE_COLS_MAX 64
 
+// The widest a column is padded to, the width a cell was cut to before 9.4.0. A longer cell prints whole and
+// overflows its row, rather than pad every row and border on the page to its width.
+#define TABLE_PAD_MAX 254
+
 /**
  * Represents a table column. The column contains
  * a value and the width (strlen of value). The value is the cell's own copy,
@@ -116,6 +120,7 @@ static void render_error(const int32_t code, const char* msg, void* view);
 static void render_ok(const char* msg, void* view);
 
 static bool each_bin(const char* name, const as_val* val, void* udata);
+static bool each_record_bin(const char* name, const as_val* val, void* udata);
 static bool each_map_entry(const as_val* key, const as_val* val, void* udata);
 static bool each_list_entry(as_val* val, void* udata);
 static bool line(table* self);
@@ -214,8 +219,10 @@ view_set_cols(as_vector *bnames, void* view)
 	uint32_t count = bnames->size < TABLE_COLS_MAX ? bnames->size : TABLE_COLS_MAX;
 
 	for (uint32_t i = 0; i < count; i++) {
-		char* bname = as_vector_get_ptr(bnames, i);
-		cell_set(&self->cols[i], bname);
+		// Named as the record's bins are, so a bin named PK has its own column, \PK.
+		char* shown = asql_shown_name(as_vector_get_ptr(bnames, i), true, false);
+		cell_set(&self->cols[i], shown);
+		free(shown);
 		self->cols[i].width++;
 	}
 	self->cols_count = count;
@@ -278,7 +285,7 @@ render(const as_val* val, void* view)
 
 				uint16_t nbins = as_rec_numbins(rec);
 				if (nbins > 0) {
-					as_rec_foreach(rec, each_bin, self);
+					as_rec_foreach(rec, each_record_bin, self);
 
 					if (g_config->record_print_metadata) {
 						
@@ -334,8 +341,9 @@ render(const as_val* val, void* view)
 						as_bytes_init_wrap(&b, p_rec->key.digest.value,
 								CF_DIGEST_KEY_SZ, false);
 						as_string digest;
+						// The string is the digest's text, which as_string_destroy() frees.
 						as_string_init(&digest,
-								removespaces(as_val_tostring(&b)), false);
+								removespaces(as_val_tostring(&b)), true);
 						each_bin(COL_NAME_META_DIGEST, (as_val*)&digest,
 									self);
 						as_string_destroy(&digest);
@@ -462,12 +470,30 @@ each_bin(const char* name, const as_val* val, void* udata)
 		cell->value = asql_val_str(val);
 		cell->width = cell->value ? (uint32_t)strlen(cell->value) : 0;
 
-		if (cell->width > self->cols[col].width) {
-			self->cols[col].width = cell->width;
+		uint32_t pad = cell->width < TABLE_PAD_MAX ? cell->width : TABLE_PAD_MAX;
+
+		if (pad > self->cols[col].width) {
+			self->cols[col].width = pad;
 		}
 	}
 
 	return true;
+}
+
+// A bin of a record. One named PK is shown as \PK, apart from the record's key, which is shown as PK, and one
+// whose name starts with a backslash gets another, so a bin named \PK stays apart from it.
+static bool
+each_record_bin(const char* name, const as_val* val, void* udata)
+{
+	char* shown = asql_shown_name(name, true, false);
+
+	if (shown == NULL) {
+		return false;
+	}
+
+	bool status = each_bin(shown, val, udata);
+	free(shown);
+	return status;
 }
 
 static bool

@@ -11,7 +11,8 @@ function assert_dynamic_deps() {
 	fi
 
 	local lib fail=0
-	local bin="target/$(uname -s)-$(uname -m)/bin/aql"
+	local bin
+	bin="target/$(uname -s)-$(uname -m)/bin/aql"
 	local needed
 	needed=$(readelf -d "$bin" | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
 	echo "aql DT_NEEDED:" $needed
@@ -60,7 +61,8 @@ function assert_system_openssl() {
 # relocations at startup, and has stack protection and FORTIFY_SOURCE checks,
 # in its own code and in the C client's.
 function assert_hardening() {
-	local platform="$(uname -s)-$(uname -m)"
+	local platform
+	platform="$(uname -s)-$(uname -m)"
 	local bin="target/$platform/bin/aql"
 	local header segments dynamic symbols client fail=0
 
@@ -81,7 +83,8 @@ function assert_hardening() {
 		echo "aql has no stack protection" >&2
 		fail=1
 	fi
-	if ! grep -qE '__[a-z]+_chk' <<<"$(grep -v __stack_chk_fail <<<"$symbols")"; then
+	# On arm64, glibc also exports __stack_chk_guard, which isn't a FORTIFY_SOURCE check.
+	if ! grep -qE '__[a-z]+_chk' <<<"$(grep -vE '__stack_chk_(fail|guard)' <<<"$symbols")"; then
 		echo "aql isn't built with FORTIFY_SOURCE" >&2
 		fail=1
 	fi
@@ -93,7 +96,7 @@ function assert_hardening() {
 		echo "the C client has no stack protection" >&2
 		fail=1
 	fi
-	if ! grep -qE '__[a-z]+_chk$' <<<"$(grep -v __stack_chk_fail <<<"$client")"; then
+	if ! grep -qE '__[a-z]+_chk$' <<<"$(grep -vE '__stack_chk_(fail|guard)' <<<"$client")"; then
 		echo "the C client isn't built with FORTIFY_SOURCE" >&2
 		fail=1
 	fi

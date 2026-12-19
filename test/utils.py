@@ -104,6 +104,16 @@ def run_containers(
     version = version or AEROSPIKE_VERSION
     image = "aerospike/aerospike-server-enterprise:{}".format(version)
 
+    # Remove existing container if present
+    try:
+        old = client.containers.get(CONTAINER_NAME)
+        old.remove(force=True)
+    except:
+        pass
+
+    # A fresh state directory, so no module or index a run before left in the SMD comes back, and a newer
+    # server's SMD doesn't reach an older one.
+    _remove_work_dir()
     _init_work_dir()
 
     mount_dir = absolute_path(WORK_DIRECTORY)
@@ -113,13 +123,6 @@ def run_containers(
     cmd = "/usr/bin/asd --foreground --config-file {}/{}".format(
         CONTAINER_DIR, conf_name
     )
-
-    # Remove existing container if present
-    try:
-        old = client.containers.get(CONTAINER_NAME)
-        old.remove(force=True)
-    except:
-        pass
 
     try:
         print("Pulling image: {}".format(image))
@@ -146,8 +149,30 @@ def run_containers(
     )
 
     _wait_for_server()
+    _check_server_version(version)
 
     return [SERVER_IP]
+
+
+def _check_server_version(version: str):
+    """Fails unless the server is the version the tag names, so a matrix job can't test latest by mistake."""
+    if version == "latest":
+        return
+
+    client = aerospike.client({"hosts": [(SERVER_IP, PORT)], "timeout": 3000}).connect()
+
+    try:
+        for error, response in client.info_all("build").values():
+            if error is None:
+                actual = response.split("\t")[-1].strip()
+
+                if actual != version and not actual.startswith(version + "."):
+                    raise RuntimeError("asked for server {}, got {}".format(version, actual))
+                return
+    finally:
+        client.close()
+
+    raise RuntimeError("no node answered the build info command")
 
 
 def _wait_for_server(timeout=30):
@@ -193,16 +218,16 @@ def check_for_valgrind() -> bool:
 
 
 def aql_path() -> str:
-    """The built aql, as an absolute path, so a test can run it from another directory."""
-    platforms = ["Linux-x86_64", "Linux-aarch64", "Darwin-x86_64", "Darwin-arm64"]
+    """The built aql for this host, as an absolute path, so a test can run it from another directory. Another
+    platform's build, such as a Rosetta one on an Apple silicon Mac, is never picked up."""
+    # The build names its directory `uname -s`-`uname -m`.
+    host = os.uname()
+    path = absolute_path("..", "target", "{}-{}".format(host.sysname, host.machine), "bin", "aql")
 
-    for root in ["..", "."]:
-        for platform in platforms:
-            path = os.path.join(root, "target", platform, "bin", "aql")
-            if os.path.isfile(path):
-                return os.path.abspath(path)
+    if os.path.isfile(path):
+        return path
 
-    raise FileNotFoundError("aql isn't built")
+    raise FileNotFoundError("aql isn't built: no {}".format(path))
 
 
 def run_aql(args=None, timeout=None, piped=None, stdin=None, cwd=None, env=None) -> subprocess.CompletedProcess:
@@ -221,6 +246,29 @@ def run_aql(args=None, timeout=None, piped=None, stdin=None, cwd=None, env=None)
     return subprocess.run(
         cmd, capture_output=True, timeout=timeout, input=piped.encode(), start_new_session=True, cwd=cwd, env=env
     )
+
+
+def server_args() -> list[str]:
+    """The arguments that point aql at the test server, with no config file. PORT is read when called, after a
+    plugin may have changed it."""
+    return ["--no-config-file", "-h", SERVER_IP, "-p", str(PORT)]
+
+
+def output(out: subprocess.CompletedProcess) -> str:
+    """What aql printed, stdout then stderr, as text."""
+    return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+
+
+def aql_commands(commands: str, args=(), env=None, server=None, timeout=60) -> str:
+    """Runs the commands, separated by semicolons, against the test server (or the server arguments given), and
+    returns stdout and stderr together."""
+    server = server_args() if server is None else list(server)
+    return output(run_aql(server + list(args) + ["-c", commands], timeout=timeout, env=env))
+
+
+def json_rows(commands: str, args=(), server=None) -> list:
+    """The rows of the last JSON document the commands printed."""
+    return json_documents(aql_commands(commands, ["-o", "json"] + list(args), server=server))[-1][0]
 
 
 def create_client(seed: tuple[str, int] = None):
@@ -291,7 +339,7 @@ def delete_sindex(name, ns):
 def create_index(name: str, set_: str, bin: str, type_: str, itype: str = "default", ns: str = "test"):
     """Creates a secondary index with the info command every supported server takes, and waits until it can be
     queried. type_ is numeric, string or geo2dsphere; itype is default, list, mapkeys or mapvalues."""
-    as_client.info_all(
+    created = as_client.info_all(
         "sindex-create:namespace={};set={};indexname={};indextype={};indexdata={},{}".format(
             ns, set_, name, itype, bin, type_
         )
@@ -301,14 +349,18 @@ def create_index(name: str, set_: str, bin: str, type_: str, itype: str = "defau
 
     while time.time() < deadline:
         for error, response in as_client.info_all("sindex-list:").values():
+            # A node that answers with an error is asked again, until the deadline.
+            if error is not None:
+                continue
+
             indexes = response.split("\t")[-1].split(";")
 
-            if error is None and any("indexname={}:".format(name) in i and "state=RW" in i for i in indexes):
+            if any("indexname={}:".format(name) in i and "state=RW" in i for i in indexes):
                 return
 
         time.sleep(0.2)
 
-    raise RuntimeError("index {} wasn't ready in 30 seconds".format(name))
+    raise RuntimeError("index {} wasn't ready in 30 seconds; sindex-create answered {}".format(name, created))
 
 
 def json_documents(output: str) -> list:

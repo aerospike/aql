@@ -76,6 +76,7 @@ typedef struct asql_vector_s {
 //
 
 bool asql_bin_name_check(as_error* err, const char* name);
+char* asql_shown_name(const char* name, bool pk, bool dollar);
 int asql_set_args(as_error* err, as_vector *udfargs, as_arraylist* arglist);
 int asql_parse_value_as(char* s, asql_value* value, asql_value_type_t vtype);
 void asql_free_value(void*);
@@ -84,4 +85,5 @@ char* asql_bytes_str(const as_bytes* bytes, uint32_t limit, bool types);
 const char* asql_bytes_language(as_bytes_type type);
 bool asql_vector_decode(const as_bytes* bytes, asql_vector* vec);
 void asql_vector_destroy(asql_vector* vec);
+void asql_number_text(char* buf, size_t size, double value, as_vector_element_type type);
 asql_value_type_t asql_value_type_from_type_name(char* str);

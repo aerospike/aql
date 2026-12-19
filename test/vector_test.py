@@ -1,14 +1,13 @@
 """Vector bins in table, raw and JSON output (TOOLS-4764).
 
-Database 8.2.1 added vector bins, and no Community Edition 8.2.1 image is published yet, so the server is Enterprise
-Edition 8.2.1, with the evaluation feature key its image carries. The Python client can't write a vector, so a Lua
-UDF stores the vector's bytes with the vector type, and the server checks them as it does a client's vector.
+Database 8.2.1 added vector bins. The suite starts the server with utils.run_containers, so it runs against the
+AEROSPIKE_VERSION each matrix job names, and skips a server older than 8.2.1. The Python client can't write a vector,
+so a Lua UDF stores the vector's bytes with the vector type, and the server checks them as it does a client's
+vector.
 """
 
-import os
-import shutil
+import re
 import struct
-import tempfile
 import time
 import unittest
 
@@ -16,51 +15,9 @@ import aerospike
 from parameterized import parameterized
 
 import utils
-from secret_agent_test import write
-from tls_test import EE_IMAGE
 
-SERVER_DIR = "/opt/aql-vector"
-SERVICE_PORT = "3000/tcp"
 NS = "test"
 SET = "vectors"
-
-SERVER_CONF = """service {
-	cluster-name aql-vector
-}
-
-logging {
-	console {
-		context any info
-	}
-}
-
-network {
-	service {
-		address any
-		port 3000
-	}
-
-	heartbeat {
-		mode mesh
-		address local
-		port 3002
-		interval 150
-		timeout 10
-	}
-
-	fabric {
-		address local
-		port 3001
-	}
-}
-
-namespace test {
-	replication-factor 1
-	storage-engine memory {
-		data-size 1G
-	}
-}
-"""
 
 # The element types: the code in a vector's header, and the struct format of an element.
 ELEMENT_TYPES = {"float16": (0x01, "e"), "int32": (0x02, "i"), "float32": (0x03, "f"), "float64": (0x04, "d")}
@@ -71,6 +28,11 @@ VECTORS = {
     "i32": ("int32", [1, -2, 3]),
     "f64": ("float64", [0.1, 1e-07, 123456789.125]),
     "f16": ("float16", [0.1, 1.5, -2.0]),
+    # From 1 to 1e17, a value is written in full, from its shortest text's digits: its exact value has others
+    # (TOOLS-4794). 2^55 is 36028797018963968 exactly, and 3.602879701896397e+16 at its shortest.
+    "big32": ("float32", [3e10, 1e11, 1e16, 1e17]),
+    "big16": ("float16", [33000.0]),
+    "big64": ("float64", [2.0**55]),
 }
 
 
@@ -90,61 +52,24 @@ def stored_values(element_type: str, values: list) -> list:
 class VectorTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.dir = tempfile.mkdtemp()
-        cls.addClassCleanup(shutil.rmtree, cls.dir)
-        # The server runs as a user other than the owner.
-        os.chmod(cls.dir, 0o755)
-        write(os.path.join(cls.dir, "aerospike.conf"), SERVER_CONF)
+        utils.run_containers(utils.SET_NAME, 1, version=utils.AEROSPIKE_VERSION)
+        cls.addClassCleanup(lambda: utils.shutdown_containers(utils.SET_NAME))
+        utils.create_client()
 
-        container = utils._get_docker_client().containers.run(
-            EE_IMAGE,
-            command="asd --foreground --config-file {}/aerospike.conf".format(SERVER_DIR),
-            name="aql-test-vector-{}".format(os.getpid()),
-            ports={SERVICE_PORT: ("127.0.0.1", None)},
-            volumes={cls.dir: {"bind": SERVER_DIR, "mode": "ro"}},
-            detach=True,
-        )
-        cls.addClassCleanup(container.remove, force=True)
-        cls.port = cls.wait_for_port(container)
-        cls.client = cls.connect()
-        cls.addClassCleanup(cls.client.close)
+        if utils.server_version() < (8, 2, 1):
+            raise unittest.SkipTest("Database 8.2.1 added vector bins")
 
-        cls.client.udf_put(utils.absolute_path("lua", "blobs.lua"))
+        cls.client = utils.as_client
+        out = utils.aql_commands("register module '{}'".format(utils.absolute_path("lua", "blobs.lua")))
+
+        if "1 module added" not in out:
+            raise RuntimeError("blobs.lua wasn't registered: " + out)
+
         cls.wait_for_udf("blobs.lua")
 
         for key, (element_type, values) in VECTORS.items():
             cls.client.put((NS, SET, key), {"n": 1})
             cls.client.apply((NS, SET, key), "blobs", "typed", ["v", vector_bytes(element_type, values).hex(), 16])
-
-    @classmethod
-    def wait_for_port(cls, container) -> int:
-        deadline = time.time() + 30
-
-        while time.time() < deadline:
-            container.reload()
-            bindings = (container.attrs["NetworkSettings"]["Ports"] or {}).get(SERVICE_PORT)
-
-            if bindings:
-                return int(bindings[0]["HostPort"])
-
-            time.sleep(0.2)
-
-        raise RuntimeError("server container {} has no port binding".format(container.name))
-
-    @classmethod
-    def connect(cls):
-        deadline = time.time() + 60
-
-        while True:
-            try:
-                # udf_put() copies a module into the client's Lua user path, which is the working directory
-                # unless set: keep the copy in this test's directory.
-                return aerospike.client({"hosts": [("127.0.0.1", cls.port)], "lua": {"user_path": cls.dir}}).connect()
-            except aerospike.exception.AerospikeError:
-                if time.time() > deadline:
-                    raise
-
-                time.sleep(0.5)
 
     @classmethod
     def wait_for_udf(cls, name: str):
@@ -157,9 +82,7 @@ class VectorTest(unittest.TestCase):
             time.sleep(0.2)
 
     def aql(self, commands: str, args=()) -> str:
-        out = utils.run_aql(["--no-config-file", "-h", "127.0.0.1", "-p", str(self.port)] + list(args)
-                            + ["-c", commands], timeout=60)
-        return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+        return utils.aql_commands(commands, args)
 
     def raw(self, key: str, settings: str = "") -> str:
         return self.aql("{}select v from test.{} where pk = '{}'".format(settings, SET, key), ["-o", "raw"])
@@ -175,6 +98,12 @@ class VectorTest(unittest.TestCase):
             ("float64", "f64", "VECTOR(float64[3]: 0.1, 1e-07, 123456789.125)"),
             # The float16 nearest 0.1 is 0.0999755859375, which 0.1 reads back as.
             ("float16", "f16", "VECTOR(float16[3]: 0.1, 1.5, -2)"),
+            # The float32 nearest 3e10 is 30000001024, which printed as such (TOOLS-4794). 1e17 is past 1e17's
+            # cut-off for writing in full.
+            ("float32_large", "big32", "VECTOR(float32[4]: 30000000000, 100000000000, 10000000000000000, 1e+17)"),
+            # The float16 nearest 33000 is 32992.
+            ("float16_large", "big16", "VECTOR(float16[1]: 33000)"),
+            ("float64_large", "big64", "VECTOR(float64[1]: 36028797018963970)"),
         ]
     )
     def test_every_value(self, _, key, expected):
@@ -199,9 +128,18 @@ class VectorTest(unittest.TestCase):
 
     @parameterized.expand([(key,) for key in VECTORS])
     def test_json(self, key):
-        """Every value, whatever BLOB_LIMIT is: an int32 as an integer, a float as the double that holds it."""
+        """Every value, whatever BLOB_LIMIT is: an int32 as an integer, and a float as the shortest number that
+        reads back as the same value of its type."""
         element_type, values = VECTORS[key]
         out = self.aql("select v from test.{} where pk = '{}'".format(SET, key), ["-o", "json", "--blob-limit", "4"])
+        vector = utils.json_documents(out)[-1][0][0]["v"]
 
-        self.assertEqual(utils.json_documents(out)[-1][0][0]["v"],
-                         {"$vector": stored_values(element_type, values), "type": element_type})
+        self.assertEqual(sorted(vector), ["$vector", "type"])
+        self.assertEqual(vector["type"], element_type)
+        self.assertEqual(stored_values(element_type, vector["$vector"]), stored_values(element_type, values))
+
+    def test_json_floats_are_shortest(self):
+        """A float32 was the double that holds it: 0.11999999731779099 for the float32 nearest 0.12. It's now
+        written as table output shows it (TOOLS-4794)."""
+        out = self.aql("select v from test.{} where pk = 'f32'".format(SET), ["-o", "json"])
+        self.assertIn('"$vector":[0.12,-0.5,0.0331,0.87,0.002,-1.25,0.5,0.75,100.0,3.0]', re.sub(r"\s+", "", out))

@@ -26,6 +26,7 @@
 #include <string.h>
 
 #include <aerospike/as_bin.h>
+#include <aerospike/as_log_macros.h>
 
 #include <json.h>
 #include <jansson.h>
@@ -104,6 +105,33 @@ asql_bin_name_check(as_error* err, const char* name)
 	}
 
 	return true;
+}
+
+// The name a bin or map key is shown by, which the caller frees; NULL if out of memory. With pk, as for a bin, the
+// name PK is \PK, apart from the record's key, which is shown as PK. With dollar, as in JSON, a name that starts
+// with $ gets a backslash in front, as \$blob, apart from aql's {"$blob": ...} forms. A name that starts with a
+// backslash then gets another, so that \PK and \$blob stay apart from the names shown that way.
+char*
+asql_shown_name(const char* name, bool pk, bool dollar)
+{
+	if (name == NULL) {
+		return NULL;
+	}
+
+	bool escape = name[0] == '\\' || (dollar && name[0] == '$') || (pk && strcmp(name, "PK") == 0);
+	size_t len = strlen(name);
+	char* shown = malloc(len + 2);
+
+	if (shown == NULL) {
+		return NULL;
+	}
+
+	if (escape) {
+		shown[0] = '\\';
+	}
+
+	memcpy(shown + (escape ? 1 : 0), name, len + 1);
+	return shown;
 }
 
 int
@@ -233,11 +261,17 @@ typedef struct text_buf_s {
 	char* buf;
 	size_t len;
 	size_t cap;
+	// Out of memory: buf is NULL, and nothing more is added.
+	bool failed;
 } text_buf;
 
 static void
 text_add(text_buf* t, const char* s, size_t n)
 {
+	if (t->failed) {
+		return;
+	}
+
 	if (t->len + n + 1 > t->cap) {
 		size_t cap = t->cap ? t->cap : 64;
 
@@ -245,7 +279,18 @@ text_add(text_buf* t, const char* s, size_t n)
 			cap *= 2;
 		}
 
-		t->buf = realloc(t->buf, cap);
+		char* buf = realloc(t->buf, cap);
+
+		if (buf == NULL) {
+			free(t->buf);
+			t->buf = NULL;
+			t->len = 0;
+			t->cap = 0;
+			t->failed = true;
+			return;
+		}
+
+		t->buf = buf;
 		t->cap = cap;
 	}
 
@@ -306,40 +351,64 @@ asql_vector_decode(const as_bytes* bytes, asql_vector* out)
 	as_error err;
 	as_vector_value* vec = as_vector_value_from_bytes(&err, bytes);
 
+	// The reason shows with VERBOSE on, as a format version aql's client doesn't know can't be told from damage.
 	if (vec == NULL) {
+		as_log_debug("vector bin doesn't decode: %s", err.message);
 		return false;
 	}
 
 	const char* type = vector_type_name(vec->element_type);
 	double* values = type ? malloc(sizeof(double) * vec->dimensions) : NULL;
-	bool ok = values != NULL;
 
-	for (uint32_t i = 0; ok && i < vec->dimensions; i++) {
-		switch (vec->element_type) {
-			case AS_VECTOR_ELEMENT_TYPE_INT32:
-				values[i] = as_vector_value_get_int32(vec)[i];
-				break;
-			case AS_VECTOR_ELEMENT_TYPE_FLOAT32:
-				values[i] = as_vector_value_get_float32(vec)[i];
-				break;
-			case AS_VECTOR_ELEMENT_TYPE_FLOAT64:
-				values[i] = as_vector_value_get_float64(vec)[i];
-				break;
-			default:
-				break;
-		}
+	if (values == NULL) {
+		as_vector_value_destroy(vec);
+		return false;
 	}
 
-	if (ok && vec->element_type == AS_VECTOR_ELEMENT_TYPE_FLOAT16) {
-		float* halves = malloc(sizeof(float) * vec->dimensions);
+	bool ok = true;
 
-		ok = halves != NULL && as_vector_value_get_float16_as_float(&err, vec, halves, vec->dimensions) == AEROSPIKE_OK;
+	switch (vec->element_type) {
+		case AS_VECTOR_ELEMENT_TYPE_FLOAT16: {
+			float* halves = malloc(sizeof(float) * vec->dimensions);
 
-		for (uint32_t i = 0; ok && i < vec->dimensions; i++) {
-			values[i] = halves[i];
+			ok = halves != NULL &&
+					as_vector_value_get_float16_as_float(&err, vec, halves, vec->dimensions) == AEROSPIKE_OK;
+
+			if (halves != NULL && ! ok) {
+				as_log_debug("float16 vector bin doesn't convert: %s", err.message);
+			}
+
+			for (uint32_t i = 0; ok && i < vec->dimensions; i++) {
+				values[i] = halves[i];
+			}
+
+			free(halves);
+			break;
 		}
+		case AS_VECTOR_ELEMENT_TYPE_INT32: {
+			const int32_t* v = as_vector_value_get_int32(vec);
 
-		free(halves);
+			for (uint32_t i = 0; i < vec->dimensions; i++) {
+				values[i] = v[i];
+			}
+			break;
+		}
+		case AS_VECTOR_ELEMENT_TYPE_FLOAT32: {
+			const float* v = as_vector_value_get_float32(vec);
+
+			for (uint32_t i = 0; i < vec->dimensions; i++) {
+				values[i] = v[i];
+			}
+			break;
+		}
+		default: {
+			const double* v = as_vector_value_get_float64(vec);
+
+			for (uint32_t i = 0; i < vec->dimensions; i++) {
+				values[i] = v[i];
+			}
+			break;
+		}
 	}
 
 	if (ok) {
@@ -383,10 +452,11 @@ same_float16(const char* text, float value)
 	return same;
 }
 
-// The shortest text of a vector element that reads back as the same value of the element type, as 0.12 for
-// the float32 nearest 0.12, rather than 0.119999997.
-static void
-format_element(char* buf, size_t size, double value, as_vector_element_type type)
+// The shortest text of a number that reads back as the same value of the type, as 0.12 for the float32 nearest
+// 0.12, rather than 0.119999997, and 0.1 for the double nearest 0.1, rather than 0.10000000000000001. Used for
+// a vector's elements and, as FLOAT64, for a double in JSON output.
+void
+asql_number_text(char* buf, size_t size, double value, as_vector_element_type type)
 {
 	if (type == AS_VECTOR_ELEMENT_TYPE_INT32) {
 		snprintf(buf, size, "%.0f", value);
@@ -417,12 +487,46 @@ format_element(char* buf, size_t size, double value, as_vector_element_type type
 		}
 	}
 
-	// %g writes 100 at 1 digit as 1e+02: write a value from 1 to 1e17 in full, as 100.
-	if (strchr(buf, 'e') != NULL && value != 0) {
-		int exponent = (int)floor(log10(fabs(value)));
+	// %g writes 100 at 1 digit as 1e+02: a value from 1 to 1e17 is written in full, as 100. Its digits are the
+	// shortest text's, followed by zeros: printing the value itself would show what it holds exactly, as
+	// 30000001024 for the float32 nearest 3e10.
+	char* e = strchr(buf, 'e');
+
+	if (e != NULL) {
+		int exponent = atoi(e + 1);
 
 		if (exponent >= 0 && exponent < 17) {
-			snprintf(buf, size, "%.*g", exponent + 1 > 17 ? 17 : exponent + 1, value);
+			char digits[32];
+			size_t n = 0;
+
+			for (const char* p = buf; p < e && n < sizeof(digits); p++) {
+				if (*p >= '0' && *p <= '9') {
+					digits[n++] = *p;
+				}
+			}
+
+			char out[64];
+			size_t o = 0;
+			size_t whole = (size_t)exponent + 1;
+
+			if (buf[0] == '-') {
+				out[o++] = '-';
+			}
+
+			for (size_t i = 0; i < whole; i++) {
+				out[o++] = i < n ? digits[i] : '0';
+			}
+
+			if (n > whole) {
+				out[o++] = '.';
+
+				for (size_t i = whole; i < n; i++) {
+					out[o++] = digits[i];
+				}
+			}
+
+			out[o] = 0;
+			snprintf(buf, size, "%s", out);
 		}
 	}
 }
@@ -462,7 +566,7 @@ text_add_vector(text_buf* t, const asql_vector* vec, uint32_t limit, bool types)
 			text_add_str(t, ", ");
 		}
 
-		format_element(num, sizeof(num), vec->values[i], vec->element_type);
+		asql_number_text(num, sizeof(num), vec->values[i], vec->element_type);
 		text_add_str(t, num);
 	}
 
@@ -573,7 +677,7 @@ text_add_map_entry(const as_val* key, const as_val* val, void* udata)
 }
 
 // A value inside a list or map, in the C client's form for every type but a blob, which is shown as at the
-// top level. A value with no text shows as <NULL>, as the C client prints it.
+// top level. A value with no text shows as <NULL>, as the C client prints a list element.
 static void
 text_add_val(text_buf* t, const as_val* val)
 {
@@ -621,6 +725,11 @@ asql_bytes_str(const as_bytes* bytes, uint32_t limit, bool types)
 	text_buf t = { 0 };
 
 	text_add_bytes(&t, bytes, limit, types);
+
+	if (t.failed) {
+		return NULL;
+	}
+
 	return t.buf ? t.buf : strdup("");
 }
 
@@ -643,7 +752,7 @@ asql_val_str(const as_val* val)
 		text_buf body = { 0 };
 		text_add_val(&body, val);
 
-		if (! types) {
+		if (body.failed || ! types) {
 			return body.buf;
 		}
 
@@ -669,7 +778,7 @@ asql_val_str(const as_val* val)
 		text_add(&str, body.buf, body.len);
 		text_add_str(&str, "')");
 		free(body.buf);
-		return str.buf;
+		return str.buf;  // NULL if out of memory
 	}
 
 	char* str = as_val_tostring(val);
@@ -677,6 +786,13 @@ asql_val_str(const as_val* val)
 	if (types && str && AS_GEOJSON == as_val_type(val)) {
 		size_t len = strlen(str) + 10;
 		char* str2 = malloc(len);
+
+		// Not str, which would print the GeoJSON as a string.
+		if (str2 == NULL) {
+			free(str);
+			return NULL;
+		}
+
 		snprintf(str2, len, "GeoJSON(%s)", str);
 		char* c;
 		if ((c = index(str2, '"'))) {
@@ -719,6 +835,10 @@ asql_parse_value_as(char* s, asql_value* value, asql_value_type_t vtype)
 	char* text = strndup(s, len);
 	int rv = 0;
 
+	if (text == NULL) {
+		return -1;
+	}
+
 	switch (vtype) {
 		case ASQL_VALUE_TYPE_INT: {
 			char* end;
@@ -738,9 +858,12 @@ asql_parse_value_as(char* s, asql_value* value, asql_value_type_t vtype)
 		}
 		case ASQL_VALUE_TYPE_FLOAT: {
 			char* end;
+			errno = 0;
 			double dbl = strtod(text, &end);
 
-			if (end == text || *end) {
+			// A number beyond a double is ERANGE with an infinity, which would be stored. A number too small for
+			// one is ERANGE with a finite result, which is kept.
+			if (end == text || *end || (errno == ERANGE && isinf(dbl))) {
 				fprintf(stderr, "Error!  Cannot cast \"%s\" to float!\n", text);
 				rv = -2;
 				break;

@@ -263,6 +263,29 @@ struct toml_table_t {
 
 static inline void xfree(const void* x) { if (x) free((void*)x); }
 
+/* Zeroes n bytes in a way the compiler can't drop. A config file may hold a
+ * password, so every buffer that held its text is wiped before it's freed. */
+static void wipe_bytes(void* p, size_t n)
+{
+    volatile unsigned char* v = p;
+    for (size_t i = 0; i < n; i++) v[i] = 0;
+}
+
+/* Frees a buffer of n bytes, wiping it first. */
+static void wipe_free(void* p, size_t n)
+{
+    if (p) {
+	wipe_bytes(p, n);
+	free(p);
+    }
+}
+
+/* Frees a string that may hold a password, wiping it first. */
+static void xfree_wiped(const char* s)
+{
+    if (s) wipe_free((void*)s, strlen(s) + 1);
+}
+
 
 enum tokentype_t {
     INVALID,
@@ -314,6 +337,9 @@ struct context_t {
 #define STRINGIFY(x) #x
 #define TOSTRING(x)  STRINGIFY(x)
 #define FLINE __FILE__ ":" TOSTRING(__LINE__)
+
+/* The largest file toml_parse_file() reads. A config file is a few kilobytes. */
+#define TOML_FILE_MAX (4 * 1024 * 1024)
 
 static tokentype_t next_token(context_t* ctx, int dotisspecial);
 
@@ -391,13 +417,17 @@ static char* normalize_string(const char* src, int srclen,
     /* scan forward on src */
     for (;;) {
 	if (off >=  max - 10) { /* have some slack for misc stuff */
-	    char* x = realloc(dst, max += 100);
+	    /* Not realloc(), which can leave the old copy behind unwiped. */
+	    char* x = malloc(max + 100);
 	    if (!x) {
-		xfree(dst);
+		wipe_free(dst, max);
 		snprintf(errbuf, errbufsz, "out of memory");
 		return 0;
 	    }
+	    if (dst) memcpy(x, dst, off);
+	    wipe_free(dst, max);
 	    dst = x;
+	    max += 100;
 	}
 	
 	/* finished? */
@@ -413,7 +443,7 @@ static char* normalize_string(const char* src, int srclen,
 	/* ch was backslash. we expect the escape char. */
 	if (sp >= sq) {
 	    snprintf(errbuf, errbufsz, "last backslash is invalid");
-	    free(dst);
+	    wipe_free(dst, max);
 	    return 0;
 	}
 
@@ -437,7 +467,7 @@ static char* normalize_string(const char* src, int srclen,
 		for (int i = 0; i < nhex; i++) {
 		    if (sp >= sq) {
 			snprintf(errbuf, errbufsz, "\\%c expects %d hex chars", ch, nhex);
-			free(dst);
+			wipe_free(dst, max);
 			return 0;
 		    }
 		    ch = *sp++;
@@ -446,7 +476,7 @@ static char* normalize_string(const char* src, int srclen,
 			: (('A' <= ch && ch <= 'F') ? ch - 'A' + 10 : -1);
 		    if (-1 == v) {
 			snprintf(errbuf, errbufsz, "invalid hex chars for \\u or \\U");
-			free(dst);
+			wipe_free(dst, max);
 			return 0;
 		    }
 		    ucs = ucs * 16 + v;
@@ -454,7 +484,7 @@ static char* normalize_string(const char* src, int srclen,
 		int n = toml_ucs_to_utf8(ucs, &dst[off]);
 		if (-1 == n) {
 		    snprintf(errbuf, errbufsz, "illegal ucs code in \\u or \\U");
-		    free(dst);
+		    wipe_free(dst, max);
 		    return 0;
 		}
 		off += n;
@@ -470,7 +500,7 @@ static char* normalize_string(const char* src, int srclen,
 	case '\\': ch = '\\'; break;
 	default: 
 	    snprintf(errbuf, errbufsz, "illegal escape char \\%c", ch);
-	    free(dst);
+	    wipe_free(dst, max);
 	    return 0;
 	}
 
@@ -768,10 +798,8 @@ static toml_table_t* create_table_in_array(context_t* ctx,
 static void parse_keyval(context_t* ctx, toml_table_t* tab);
 
 
-/* We are at '{ ... }'.
- * Parse the table.
- */
-/* Deeper nesting overflows the stack. */
+/* Each nested inline table or array recurses; this bounds the stack a config
+ * file can use. */
 #define MAX_NESTING 100
 
 static void parse_table_body(context_t* ctx, toml_table_t* tab);
@@ -799,6 +827,9 @@ static void parse_array(context_t* ctx, toml_array_t* arr)
     ctx->depth--;
 }
 
+/* We are at '{ ... }'.
+ * Parse the table.
+ */
 static void parse_table_body(context_t* ctx, toml_table_t* tab)
 {
     EAT_TOKEN(ctx, LBRACE);
@@ -1310,9 +1341,9 @@ toml_table_t* toml_parse_file(FILE* fp,
 			      char* errbuf,
 			      int errbufsz)
 {
-    int bufsz = 0;
+    size_t bufsz = 0;
     char* buf = 0;
-    int off = 0;
+    size_t off = 0;
 
     /* prime the buf[] */
     bufsz = 1000;
@@ -1321,28 +1352,50 @@ toml_table_t* toml_parse_file(FILE* fp,
         return 0;
     }
 
-    /* read from fp into buf */
+    /* read from fp into buf, growing it geometrically up to TOML_FILE_MAX: a
+     * file such as /dev/zero, or a pipe that never ends, is refused rather
+     * than read until memory runs out. */
     while (! feof(fp)) {
-	bufsz += 1000;
-	
-	/* Allocate 1 extra byte because we will tag on a NUL */
-	char* x = realloc(buf, bufsz + 1);
-	if (!x) {
-	    snprintf(errbuf, errbufsz, "out of memory");
-	    xfree(buf);
-	    return 0;
+	if (off == bufsz) {
+	    if (bufsz >= TOML_FILE_MAX) {
+		snprintf(errbuf, errbufsz, "file too large: %d bytes or more", TOML_FILE_MAX);
+		wipe_free(buf, bufsz + 1);
+		return 0;
+	    }
+
+	    size_t grown = bufsz * 2 < TOML_FILE_MAX ? bufsz * 2 : TOML_FILE_MAX;
+
+	    /* Allocate 1 extra byte because we will tag on a NUL. Not
+	     * realloc(), which can leave the old copy behind unwiped. */
+	    char* x = malloc(grown + 1);
+	    if (!x) {
+		snprintf(errbuf, errbufsz, "out of memory");
+		wipe_free(buf, bufsz + 1);
+		return 0;
+	    }
+	    memcpy(x, buf, off);
+	    wipe_free(buf, bufsz + 1);
+	    buf = x;
+	    bufsz = grown;
 	}
-	buf = x;
 
 	errno = 0;
-	int n = fread(buf + off, 1, bufsz - off, fp);
+	size_t n = fread(buf + off, 1, bufsz - off, fp);
 	if (ferror(fp)) {
 	    snprintf(errbuf, errbufsz, "%s",
 		     errno ? strerror(errno) : "Error reading file");
-	    free(buf);
+	    wipe_free(buf, bufsz + 1);
 	    return 0;
 	}
 	off += n;
+    }
+
+    /* toml_parse() stops at the first NUL, so whatever followed one, such as
+     * an [include] or [secret-agent] section, would be passed over silently. */
+    if (memchr(buf, 0, off)) {
+	snprintf(errbuf, errbufsz, "file contains a NUL byte");
+	wipe_free(buf, bufsz + 1);
+	return 0;
     }
 
     /* tag on a NUL to cap the string */
@@ -1350,7 +1403,7 @@ toml_table_t* toml_parse_file(FILE* fp,
 
     /* parse it, cleanup and finish */
     toml_table_t* ret = toml_parse(buf, errbuf, errbufsz);
-    free(buf);
+    wipe_free(buf, bufsz + 1);
     return ret;
 }
 
@@ -1359,7 +1412,7 @@ static void xfree_kval(toml_keyval_t* p)
 {
     if (!p) return;
     xfree(p->key);
-    xfree(p->val);
+    xfree_wiped(p->val);
     xfree(p);
 }
 
@@ -1372,7 +1425,7 @@ static void xfree_arr(toml_array_t* p)
     xfree(p->key);
     switch (p->kind) {
     case 'v':
-	for (int i = 0; i < p->nelem; i++) xfree(p->u.val[i]);
+	for (int i = 0; i < p->nelem; i++) xfree_wiped(p->u.val[i]);
 	xfree(p->u.val);
 	break;
 
@@ -1853,6 +1906,8 @@ int toml_rtod(const char* src, double* ret_)
 static char* kill_line_ending_backslash(char* str)
 {
     if (!str) return 0;
+
+    size_t len = strlen(str);
     
     /* first round: find (backslash, \n) */
     char* p = str;
@@ -1868,6 +1923,10 @@ static char* kill_line_ending_backslash(char* str)
 	q += strspn(q, " \t\r\n");
 	memmove(p, q, strlen(q) + 1);
     }
+
+    /* The moves leave the end of the old text past the new end: wipe it. */
+    size_t kept = strlen(str);
+    wipe_bytes(str + kept, len - kept);
 
     return str;
 }

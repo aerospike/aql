@@ -7,34 +7,7 @@ setup() {
   REPO_ROOT="$(cd "$BATS_TEST_DIRNAME/../../.." && pwd)"
   VERSION_FILE="$REPO_ROOT/VERSION"
   load "$BATS_TEST_DIRNAME/version_lib.sh"
-}
-
-installed_with() {
-  if command -v dpkg-query >/dev/null && dpkg-query -W aerospike-aql >/dev/null 2>&1; then
-    echo deb
-  elif command -v rpm >/dev/null && rpm -q aerospike-aql >/dev/null 2>&1; then
-    echo rpm
-  fi
-}
-
-loaded_openssl() {
-  ldd "$(readlink -f "$(command -v aql)")" | awk '$1 ~ /^lib(ssl|crypto)\.so/ { print $1, $3 }'
-}
-
-owning_package() {
-  local file
-  file="$(readlink -f "$1")"
-  case "$(installed_with)" in
-    deb) dpkg-query -S "$file" | cut -d: -f1 ;;
-    rpm) rpm -qf --qf '%{NAME}\n' "$file" ;;
-  esac
-}
-
-declared_dependencies() {
-  case "$(installed_with)" in
-    deb) dpkg-query -W -f='${Depends}' aerospike-aql | tr ',|' '\n\n' | sed -E 's/\(.*\)//; s/^ +//; s/ +$//' ;;
-    rpm) rpm -q --requires aerospike-aql | awk '{ print $1 }' ;;
-  esac
+  load "$BATS_TEST_DIRNAME/package_lib.sh"
 }
 
 @test "can run aql" {

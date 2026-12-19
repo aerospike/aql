@@ -1,7 +1,10 @@
 """UDF commands that no other suite ran (TOOLS-4760): SHOW MODULES and REMOVE MODULE, AGGREGATE (stream UDFs), and
 EXECUTE as a background scan or query job. CI runs this suite against each supported server version."""
 
+import os
 import re
+import shutil
+import tempfile
 import time
 import unittest
 
@@ -10,7 +13,7 @@ from parameterized import parameterized
 import utils
 
 NS = "test"
-SERVER = ["--no-config-file", "-h", utils.SERVER_IP, "-p", str(utils.PORT)]
+SERVER = utils.server_args()
 LUA = utils.absolute_path("lua")
 
 
@@ -23,13 +26,8 @@ def tearDownModule():
     utils.shutdown_containers(utils.SET_NAME)
 
 
-def aql(commands: str, args=()) -> str:
-    out = utils.run_aql(SERVER + list(args) + ["-c", commands], timeout=60)
-    return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
-
-
-def rows(commands: str, args=()) -> list:
-    return utils.json_documents(aql(commands, ["-o", "json"] + list(args)))[-1][0]
+aql = utils.aql_commands
+rows = utils.json_rows
 
 
 def register(module: str) -> str:
@@ -61,6 +59,56 @@ class ModuleTest(unittest.TestCase):
 
     def test_register_a_missing_file(self):
         self.assertIn("Cannot open file /nonexistent/x.lua", aql("register module '/nonexistent/x.lua'"))
+
+    def refused(self, path: str, error: str):
+        """The file is refused, and aql goes on to the next command (TOOLS-4794)."""
+        out = utils.run_aql(SERVER + ["-c", "register module '{}'; show modules".format(path)], timeout=60)
+        text = utils.output(out)
+
+        self.assertGreaterEqual(out.returncode, 0, text)
+        self.assertIn(error, text)
+        self.assertIn("show modules", text)
+        self.assertNotIn("1 module added", text)
+
+    def test_register_a_device(self):
+        """/dev/zero has no size, and was read past the end of a 0-byte buffer until aql crashed."""
+        self.refused("/dev/zero", "Cannot register /dev/zero: not a regular file")
+
+    def test_register_a_directory(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        self.refused(directory, "Cannot register {}: not a regular file".format(directory))
+
+    def test_register_an_empty_file(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        path = os.path.join(directory, "empty.lua")
+        open(path, "w").close()
+
+        self.refused(path, "Cannot register {}: its size, 0 bytes, isn't from 1 to 16777216".format(path))
+
+    def test_register_a_file_too_large(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        path = os.path.join(directory, "huge.lua")
+
+        # Sparse, so it takes no space.
+        with open(path, "w") as f:
+            f.truncate(16 * 1024 * 1024 + 1)
+
+        self.refused(path, "Cannot register {}: its size, 16777217 bytes, isn't from 1 to 16777216".format(path))
+
+    @parameterized.expand([("beyond_the_server", 129), ("beyond_the_buffer", 1100)])
+    def test_describe_a_name_too_long(self, _, length):
+        """The name was formatted into a 1024-byte buffer with no bound: 1006 characters aborted aql in
+        __sprintf_chk, or overflowed the stack without FORTIFY_SOURCE (TOOLS-4794)."""
+        name = "m" * (length - 4) + ".lua"
+        out = utils.run_aql(SERVER + ["-c", "desc module {}; get timeout".format(name)], timeout=60)
+        text = utils.output(out)
+
+        self.assertGreaterEqual(out.returncode, 0, text)
+        self.assertIn("Module name is too long: ", text)
+        self.assertIn("TIMEOUT = ", text)
 
 
 class AggregateTest(unittest.TestCase):
@@ -117,8 +165,8 @@ DEBUG = ["warn", "info", "debug"]
 
 class VerboseTest(unittest.TestCase):
     """VERBOSE sets the C client's log level, which a stream UDF's log lines show: aql runs the stream function too, for
-    the last stage, and the client logs the lines from that run at its own level. -v and no -v set DEBUG and WARN, but
-    SET VERBOSE TRUE set TRACE, and SET VERBOSE FALSE and RESET VERBOSE set INFO (TOOLS-4765)."""
+    the last stage, and the client logs the lines from that run at its own level. SET VERBOSE TRUE sets DEBUG, and SET
+    VERBOSE FALSE and RESET VERBOSE set WARN, as -v and no -v do. Guards TOOLS-4765, where they set TRACE and INFO."""
 
     @classmethod
     def setUpClass(cls):

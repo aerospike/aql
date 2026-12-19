@@ -56,7 +56,8 @@ typedef struct {
 typedef struct {
 	void* rview;
 	bool limit_set;
-	atomic_int record_limit;
+	// A LIMIT can be beyond an int.
+	atomic_llong record_limit;
 } query_cb_udata;
 
 

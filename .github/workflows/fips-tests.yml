@@ -3,8 +3,6 @@ name: FIPS Tests
 on:
   push:
     branches: ["*"]
-  pull_request:
-    branches: ["dependabot/**"]
 
 jobs:
   fips:
