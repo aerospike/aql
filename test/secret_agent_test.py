@@ -913,9 +913,10 @@ class SecretAgentOptionTest(unittest.TestCase):
             "sa-ca-file in the [secret-agent] config section: cannot read file {}".format(self.missing), out
         )
 
-    def test_ca_file_kept_when_include_directory_file_has_a_rejected_cluster_key(self):
-        """asbackup's use-services-alternate in a shared astools.conf skips the file in aql, but its
-        agent section still applies."""
+    def test_include_directory_file_with_a_rejected_cluster_key_stops(self):
+        """asbackup's use-services-alternate in a shared astools.conf skipped the file in aql, and its agent section
+        still applied. Any error in a file in an include directory now stops aql, before the agent is asked, as the
+        key does in a default or named file (TOOLS-4794)."""
         port, requests = self.answering_agent()
         directory = self.include_directory(
             {
@@ -926,7 +927,10 @@ class SecretAgentOptionTest(unittest.TestCase):
         )
         rc, out = self.run_with_include_directory(directory, port)
 
-        self.assert_ca_file_applied(requests, rc, out)
+        self.assertEqual(rc, 255, out)
+        self.assertEqual(requests, [])
+        self.assertIn("Unknown parameter `use-services-alternate` in `cluster` section", out)
+        self.assertNotIn(CONNECT_FAILED, out)
 
     def test_symlinked_include_directory_file_is_read(self):
         port, requests = self.answering_agent()
@@ -941,8 +945,8 @@ class SecretAgentOptionTest(unittest.TestCase):
         """A link to a directory is followed, and a directory is read once, so a link loop ends (TOOLS-4794). It was
         not followed, so a link to a directory with settings was neither read nor recorded."""
         port, requests = self.answering_agent()
-        directory = self.include_directory({"agent.conf": "[secret-agent]\nsa-port = {}\n".format(port),
-                                            "bad.conf": "[cluster]\nunknown-key = 1\n"})
+        directory = self.include_directory({"agent.conf": "[secret-agent]\nsa-port = {}\n".format(port)})
+        os.symlink(os.path.join(directory, "missing.conf"), os.path.join(directory, "bad.conf"))
         os.symlink(directory, os.path.join(directory, "loop"))
         os.symlink(directory, os.path.join(directory, "again"))
         config = self.config(
@@ -951,7 +955,8 @@ class SecretAgentOptionTest(unittest.TestCase):
         rc, out = run([], config=config, timeout=30)
 
         self.assertNotIn("cannot read config file", out)
-        self.assertEqual(out.count("Skipped config file {}\n".format(os.path.join(directory, "bad.conf"))), 1, out)
+        self.assertEqual(out.count("Skipped config file {}: No such file or directory\n".format(
+            os.path.join(directory, "bad.conf"))), 1, out)
 
     def test_kubernetes_style_mount(self):
         """A ConfigMap or Secret mount: the files are links into "..data", a link to a "..<timestamp>" directory,

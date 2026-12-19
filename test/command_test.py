@@ -1125,9 +1125,9 @@ class ConfigFileOptionTest(unittest.TestCase):
         # [aql] is replaced whole, so its socket-timeout is not read.
         self.assertIn("SOCKET_TIMEOUT = -1\n", out)
 
-    def test_too_long_udfuser_in_an_include_directory_is_not_applied(self):
-        """The path was stored before it was checked, so a skipped include-directory file left it in effect
-        (TOOLS-4794)."""
+    def test_too_long_udfuser_in_an_include_directory_stops(self):
+        """The path was stored before it was checked, so a skipped include-directory file left it in effect. Such a
+        file now stops aql, before the path or anything after it is used (TOOLS-4794)."""
         include = tempfile.mkdtemp(dir=self.dir)
 
         with open(os.path.join(include, "long.conf"), "w") as f:
@@ -1136,8 +1136,10 @@ class ConfigFileOptionTest(unittest.TestCase):
         out = self.run_with('[cluster]\nhost = "{}"\nport = {}\n[aql]\nudfuser = "/tmp/udfs"\n[include]\ndirectory = "{}"\n'
                             .format(utils.SERVER_IP, utils.PORT, include))
 
-        self.assertIn("Skipped config file {}".format(os.path.join(include, "long.conf")), out)
-        self.assertIn("LUA_USERPATH = /tmp/udfs\n", out)
+        self.assertIn("`udfuser` in `aql` section: path is longer than 255 bytes", out)
+        self.assertIn("in file [1:{}]".format(os.path.join(include, "long.conf")), out)
+        self.assertNotIn("Skipped config file", out)
+        self.assertNotIn("LUA_USERPATH", out)
 
     def test_port_beyond_an_int_is_refused(self):
         """2^32 + 10000 once wrapped around to the server's port 10000 (TOOLS-4761). The error gives the range, as

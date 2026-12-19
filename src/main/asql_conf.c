@@ -184,14 +184,14 @@ static bool config_aql(toml_table_t* conftab, asql_config* c, const char* instan
 static bool config_secret_agent(toml_table_t* conftab, asql_config* c, const char* instance, char errbuf[]);
 static bool config_include(toml_table_t* conftab, asql_config* c, const char* instance, int level);
 
-static void config_skipped(asql_config* c, const char* path, const char* reason, bool agent_read);
+static void config_skipped(asql_config* c, const char* path, const char* reason);
 static bool config_open_failed(asql_config* c, const char* fname, conf_file_kind kind, int err);
 static bool user_config_path(char* path, size_t size);
 
 static bool config_from_dir(asql_config* c, const char* instance, const char* dirname, int level, bool named);
 static void dir_walks_free(void);
 static bool config_from_file(asql_config* c, const char* instance, const char* fname, int level,
-		conf_file_kind kind, bool* agent_read);
+		conf_file_kind kind);
 static bool config_from_files(asql_config* c, const char* instance, const char* cmd_config_fname);
 static void config_default(asql_config* c, const char* instance);
 
@@ -369,7 +369,7 @@ print_config_file_option()
                     "                      as under ssh -t or docker exec -t, is a terminal.\n");
 	fprintf(stdout, " --fail-on-skipped    Stop, before a password is read or aql connects, when a\n"
                     "                      file in an include directory was skipped: it couldn't\n"
-                    "                      be read, or aql refused a value in it. Takes no value.\n"
+                    "                      be read, or wasn't a regular file. Takes no value.\n"
                     "                      In a config file: fail-on-skipped = true, in [aql].\n"
                     "                      Default: false\n");
 	fprintf(stdout, " -T, --timeout=ms     Set the timeout (ms) for commands. Default: 1000\n");
@@ -442,12 +442,13 @@ print_config_help(int argc, char* argv[])
 	fprintf(stdout, "read and parsed, and a directory that [include] directory names must be\n");
 	fprintf(stdout, "opened, or aql stops. That holds wherever the [include] is, in a default\n");
 	fprintf(stdout, "configuration file too. A file in an include directory, or in a directory in\n");
-	fprintf(stdout, "it, must parse too. One that can't be read, isn't a regular file, or has a\n");
-	fprintf(stdout, "value aql refuses is skipped, as is a directory in it that can't be opened,\n");
-	fprintf(stdout, "and then 'secrets:' passwords are refused: it may have held the\n");
-	fprintf(stdout, "[secret-agent] section. aql goes on without a skipped file's settings: TLS\n");
-	fprintf(stdout, "settings in it are lost, and aql connects without TLS. Name such a file with\n");
-	fprintf(stdout, "[include] file, which must load, or set fail-on-skipped.\n");
+	fprintf(stdout, "it, that can be read must load whole too: a parse error, a value aql refuses\n");
+	fprintf(stdout, "or a key it doesn't know stops aql. One that can't be read or isn't a regular\n");
+	fprintf(stdout, "file is skipped, as is a directory in it that can't be opened, and then\n");
+	fprintf(stdout, "'secrets:' passwords are refused: it may have held the [secret-agent]\n");
+	fprintf(stdout, "section. aql goes on without a skipped file's settings: TLS settings in it are\n");
+	fprintf(stdout, "lost, and aql connects without TLS. Name such a file with [include] file,\n");
+	fprintf(stdout, "which must load, or set fail-on-skipped.\n");
 	fprintf(stdout, "\n\n");
 }
 
@@ -516,7 +517,7 @@ config_init(asql_config* conf, int argc, char* argv[], char** cmd, char** fname,
 	config_default(conf, instance);
 
 	if (read_conf_files) {
-		bool loaded = read_only_conf_file ? config_from_file(conf, instance, config_fname, 0, CONF_NAMED, NULL) :
+		bool loaded = read_only_conf_file ? config_from_file(conf, instance, config_fname, 0, CONF_NAMED) :
 				config_from_files(conf, instance, config_fname);
 
 		dir_walks_free();
@@ -1674,11 +1675,11 @@ config_secret_agent(toml_table_t* conftab, asql_config* c, const char* instance,
 	return status;
 }
 
-// A file skipped in an include directory may have held Secret Agent settings that were never read. Then a
-// "secrets:" password isn't fetched: it could go to another agent, or without TLS. agent_read says that all of
-// the file's agent settings were read, as when only its [cluster] section had a key aql doesn't know.
+// A file skipped in an include directory, one that can't be read or isn't a regular file, or a directory in it that
+// can't be opened, may have held Secret Agent settings. Then a "secrets:" password isn't fetched: it could go to
+// another agent, or without TLS.
 static void
-config_skipped(asql_config* c, const char* path, const char* reason, bool agent_read)
+config_skipped(asql_config* c, const char* path, const char* reason)
 {
 	if (reason) {
 		fprintf(stderr, "Skipped config file %s: %s\n", path, reason);
@@ -1690,12 +1691,10 @@ config_skipped(asql_config* c, const char* path, const char* reason, bool agent_
 	c->base.files_skipped = true;
 
 	// The flag, not the copy of the path, refuses secrets, so it holds when strdup() fails.
-	if (! agent_read) {
-		if (! c->base.sa.skipped) {
-			c->base.sa.skipped_file = strdup(path);
-		}
-		c->base.sa.skipped = true;
+	if (! c->base.sa.skipped) {
+		c->base.sa.skipped_file = strdup(path);
 	}
+	c->base.sa.skipped = true;
 }
 
 // The directories include walks have read in this run, so a link loop, or a directory included again from a file
@@ -1799,7 +1798,7 @@ config_from_dir(asql_config* c, const char* instance, const char* dirname, int l
 
 	if (! added) {
 		closedir(dp);
-		config_skipped(c, dirname, "out of memory", false);
+		config_skipped(c, dirname, "out of memory");
 		return true;
 	}
 
@@ -1818,37 +1817,36 @@ config_from_dir(asql_config* c, const char* instance, const char* dirname, int l
 		struct stat statbuf;
 
 		if (lstat(path, &statbuf) != 0) {
-			config_skipped(c, path, strerror(errno), false);
+			config_skipped(c, path, strerror(errno));
 			continue;
 		}
 
 		// A link is followed, to a file or to a directory, as in a Kubernetes ConfigMap mount
 		// ("..data -> ..<timestamp>"). A directory is read once, so a link loop ends.
 		if (S_ISLNK(statbuf.st_mode) && stat(path, &statbuf) != 0) {
-			config_skipped(c, path, strerror(errno), false);
+			config_skipped(c, path, strerror(errno));
 			continue;
 		}
 
 		bool loaded = true;
-		bool agent_read = false;
 
 		if (S_ISDIR(statbuf.st_mode)) {
 			loaded = config_from_dir(c, instance, path, level, false);
 		} else if (S_ISREG(statbuf.st_mode)) {
-			loaded = config_from_file(c, instance, path, level, CONF_IN_DIR, &agent_read);
+			loaded = config_from_file(c, instance, path, level, CONF_IN_DIR);
 		} else if (! is_dev_null(&statbuf)) {
 			// A FIFO, socket or device isn't read, and may have been meant to hold settings.
-			config_skipped(c, path, "not a regular file", false);
+			config_skipped(c, path, "not a regular file");
 		}
 
 		if (! loaded) {
-			if (c->base.sa.section_rejected || c->base.sa.load_stopped) {
+			if (c->base.sa.load_stopped) {
 				closedir(dp);
 				return false;
 			}
 
-			// Any other error in a file inside an include directory skips the file.
-			config_skipped(c, path, NULL, agent_read);
+			// A directory in it that can't be opened or read is skipped.
+			config_skipped(c, path, NULL);
 		}
 	}
 
@@ -1892,7 +1890,7 @@ config_include(toml_table_t* conftab, asql_config* c, const char* instance, int 
 			status = config_str(curtab, name, &fname);
 
 			if (status) {
-				if (! config_from_file(c, instance, fname, level + 1, CONF_NAMED, NULL)) {
+				if (! config_from_file(c, instance, fname, level + 1, CONF_NAMED)) {
 					free(fname);
 					return false;
 				}
@@ -1939,7 +1937,7 @@ config_open_failed(asql_config* c, const char* fname, conf_file_kind kind, int e
 			return true;
 
 		case CONF_IN_DIR:
-			config_skipped(c, fname, strerror(err), false);
+			config_skipped(c, fname, strerror(err));
 			return true;
 
 		default:
@@ -1949,11 +1947,10 @@ config_open_failed(asql_config* c, const char* fname, conf_file_kind kind, int e
 	}
 }
 
-// agent_read, if not NULL, is set when all the file's Secret Agent settings were read, even if a later section
-// failed.
+// A file that can be read must load whole, or aql stops: one in an include directory too, which was skipped, so
+// that aql went on without what it held, such as the TLS settings (TOOLS-4794).
 static bool
-config_from_file(asql_config* c, const char* instance, const char* fname, int level, conf_file_kind kind,
-		bool* agent_read)
+config_from_file(asql_config* c, const char* instance, const char* fname, int level, conf_file_kind kind)
 {
 	if (++s_files_opened > CONF_FILES_MAX) {
 		fprintf(stderr, "Error: more than %d config files, through includes\n", CONF_FILES_MAX);
@@ -1979,30 +1976,19 @@ config_from_file(asql_config* c, const char* instance, const char* fname, int le
 	fclose(fp);
 	wipe(iobuf, sizeof(iobuf));
 
-	if (! conftab) {
-		// errbuf says why it didn't parse. A file in an include directory that doesn't parse stops aql, as a named
-		// file does: it was skipped, and aql went on without what it held, such as the TLS settings.
-		if (kind == CONF_IN_DIR) {
-			c->base.sa.load_stopped = true;
-		}
-	}
-	else if (! config_secret_agent(conftab, c, instance, errbuf)) {
-		c->base.sa.section_rejected = true;
-	}
-	else {
-		// This file's [secret-agent] section has been read. A file it includes may have one too, which an error
-		// before the include is processed leaves unread.
-		if (agent_read) {
-			*agent_read = ! toml_table_in(conftab, "include");
-		}
-
-		status = config_cluster(conftab, c, instance, errbuf) && config_aql(conftab, c, instance, errbuf) &&
-				config_include(conftab, c, instance, level);
+	// errbuf says why a file didn't parse.
+	if (conftab) {
+		status = config_secret_agent(conftab, c, instance, errbuf) && config_cluster(conftab, c, instance, errbuf) &&
+				config_aql(conftab, c, instance, errbuf) && config_include(conftab, c, instance, level);
 	}
 
 	toml_free(conftab);
 
 	if (! status) {
+		if (kind == CONF_IN_DIR) {
+			c->base.sa.load_stopped = true;
+		}
+
 		// With no message, the error was printed where it was found, such as in an included file.
 		if (errbuf[0]) {
 			fprintf(stderr, "Parse error `%s` in file [%d:%s]\n", errbuf, level, fname);
@@ -2038,7 +2024,6 @@ config_default(asql_config* c, const char* instance)
 	c->base.sa.timeout_ms = SA_DEFAULT_TIMEOUT_MS;
 	c->base.sa.cafile = NULL;
 	c->base.sa.cafile_opt = NULL;
-	c->base.sa.section_rejected = false;
 	c->base.sa.load_stopped = false;
 	c->base.sa.skipped = false;
 	c->base.sa.skipped_file = NULL;
@@ -2073,7 +2058,7 @@ config_from_files(asql_config* c, const char* instance,
 		const char* cmd_config_fname)
 {
 	// Load /etc/aerospike/astools.conf
-	if (! config_from_file(c, instance, "/etc/aerospike/astools.conf", 0, CONF_DEFAULT, NULL)) {
+	if (! config_from_file(c, instance, "/etc/aerospike/astools.conf", 0, CONF_DEFAULT)) {
 		return false;
 	}
 
@@ -2084,13 +2069,13 @@ config_from_files(asql_config* c, const char* instance,
 		return false;
 	}
 
-	if (user_config_fname[0] && ! config_from_file(c, instance, user_config_fname, 0, CONF_DEFAULT, NULL)) {
+	if (user_config_fname[0] && ! config_from_file(c, instance, user_config_fname, 0, CONF_DEFAULT)) {
 		return false;
 	}
 
 	// Load user passed conf file
 	if (cmd_config_fname) {
-		if (! config_from_file(c, instance, cmd_config_fname, 0, CONF_NAMED, NULL)) {
+		if (! config_from_file(c, instance, cmd_config_fname, 0, CONF_NAMED)) {
 			return false;
 		}
 	}
