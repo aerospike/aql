@@ -42,7 +42,8 @@ USERS = {
 SELECT_SEED = "SELECT * FROM test.sa WHERE PK = 'seed'"
 SEED_ROW = '| "seed" | 7 |'
 INVALID_CREDENTIAL = "AEROSPIKE_INVALID_CREDENTIAL"
-LOGIN_FAILED = "Error 65: Failed to connect\n"
+# From C client 8.0.0, the hosts tried follow, as in "Failed to connect to [1] host(s): ...".
+LOGIN_FAILED = "Error 65: Failed to connect"
 
 
 def server_conf(port: int) -> str:
@@ -146,6 +147,22 @@ def admin_client(container, port: int, timeout: float = 60):
         time.sleep(0.5)
 
 
+def put_once_permitted(client, key, bins: dict, timeout: float = 30):
+    """Writes as soon as the server applies a role just granted. The admin command returns before the server's
+    permission checks see the change, so a write right after it can fail with ROLE_VIOLATION."""
+    deadline = time.time() + timeout
+
+    while True:
+        try:
+            client.put(key, bins, policy={"key": aerospike.POLICY_KEY_SEND})
+            return
+        except aerospike.exception.RoleViolation:
+            if time.time() > deadline:
+                raise
+
+            time.sleep(0.2)
+
+
 class SecretAgentServerTest(unittest.TestCase):
     """Logs in to a secured Enterprise server with passwords from a real secret agent."""
 
@@ -185,7 +202,8 @@ class SecretAgentServerTest(unittest.TestCase):
             cls.client.admin_create_user(user, password, ["read-write"])
             cls.addClassCleanup(cls.client.admin_drop_user, user)
 
-        cls.client.put(("test", "sa", "seed"), {"a": 7}, policy={"key": aerospike.POLICY_KEY_SEND})
+        # admin was granted read-write just above.
+        put_once_permitted(cls.client, ("test", "sa", "seed"), {"a": 7})
 
     def config(self, content: str) -> str:
         path = os.path.join(self.dir, "astools-{}.conf".format(uuid.uuid4().hex))

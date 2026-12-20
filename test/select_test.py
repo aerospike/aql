@@ -1,4 +1,5 @@
 
+import os
 import sys
 import time
 import unittest
@@ -298,6 +299,25 @@ class SelectPositiveTest(unittest.TestCase):
         self.assertRegex(str(output.stdout), check_str)
 
 
+    @parameterized.expand(
+        [
+            # A query counted its limit in an int, which 2^32 wrapped to 0 (TOOLS-4794).
+            ("query", "select * from test.{} where a-int = 0 limit 4294967296", "20 rows in set"),
+            ("scan", "select * from test.{} limit 9999999999", "100 rows in set"),
+        ]
+    )
+    def test_limit_beyond_an_int(self, _, cmd, check_str):
+        output = utils.run_aql(["-h", self.ips[0], "-p", str(utils.PORT), "-c", cmd.format(utils.SET_NAME)])
+
+        self.assertEqual(output.returncode, 0)
+        self.assertIn(check_str, output.stdout.decode())
+
+
+# Fills malloc'd memory, so freeing a struct that was never written crashes instead of passing by chance:
+# MALLOC_PERTURB_ on glibc, MallocPreScribble on macOS.
+SCRIBBLED = dict(os.environ, MALLOC_PERTURB_="251", MallocPreScribble="1", MallocScribble="1")
+
+
 class SelectNegativeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -354,3 +374,68 @@ class SelectNegativeTest(unittest.TestCase):
         self.assertEqual(output.returncode, 0)
         print(str(output.stderr))
         self.assertTrue(assert_str in output.stderr.decode(sys.stdout.encoding))
+
+    def run_then_get(self, cmd: str) -> str:
+        """Runs the command and then GET TIMEOUT, in one -c, with malloc'd memory scribbled. The GET shows aql went
+        on after the error."""
+        output = utils.run_aql(
+            ["--no-config-file", "-h", self.ips[0], "-p", str(utils.PORT), "-c", cmd + "; get timeout"],
+            timeout=60, env=SCRIBBLED,
+        )
+        text = output.stdout.decode(errors="replace") + output.stderr.decode(errors="replace")
+
+        # A negative code is a signal, as a crash in free().
+        self.assertGreaterEqual(output.returncode, 0, text)
+        self.assertIn("TIMEOUT = 1000", text)
+        return text
+
+    @parameterized.expand(
+        [
+            # The second clause was malloc'd and never zeroed, so a clause that stopped part-way freed garbage
+            # (TOOLS-4794).
+            ("unfinished", "select * from test.testset where a = 1 and", "Syntax error"),
+            ("cast_that_fails", "select * from test.testset where a = 1 and b = INT('x')", "Cannot cast"),
+            ("int_beyond_int64", "select * from test.testset where a = 1 and b = 99999999999999999999",
+             "outside the int64 range"),
+            ("trailing_limit", "select * from test.testset where a = 1 and b = INT('x') limit 5", "Cannot cast"),
+            # The error named the double where clause, though the operator was '=' (TOOLS-4794).
+            ("cast_that_doesnt_parse", "select * from test.testset where a = 1 and b = INT(5 limit 5",
+             "Unsupported command format with token"),
+        ]
+    )
+    def test_second_where_clause_that_fails(self, _, cmd, error):
+        text = self.run_then_get(cmd)
+
+        self.assertIn(error, text)
+
+    def test_second_where_clause_with_another_operator(self):
+        """The struct is freed here too; it leaked (TOOLS-4794)."""
+        self.assertIn("Double where clause only supports '=' expressions.",
+                      self.run_then_get("select * from test.testset where a = 1 and b between 1 and 3"))
+
+    @parameterized.expand(
+        [
+            # The LIMIT value was malloc'd and never zeroed, so a value that failed freed garbage, and the struct
+            # leaked (TOOLS-4794).
+            ("empty_cast", "select * from test.testset limit INT('')", "Cannot cast"),
+            ("beyond_int64", "select * from test.testset limit 99999999999999999999", "outside the int64 range"),
+            ("string", "select * from test.testset limit 'abc'", "Unsupported command format"),
+            ("where_after_limit", "select * from test.testset limit 5 where", "Syntax error"),
+        ]
+    )
+    def test_limit_that_fails(self, _, cmd, error):
+        self.assertIn(error, self.run_then_get(cmd))
+
+    @parameterized.expand(
+        [
+            # A scan took a negative LIMIT as no limit, and a query as none (TOOLS-4794).
+            ("scan", "select * from test.testset limit -5", "-5"),
+            ("scan_minus_1", "select * from test.testset limit -1", "-1"),
+            ("query", "select * from test.testset where b = 1 limit -5", "-5"),
+        ]
+    )
+    def test_negative_limit_is_refused(self, _, cmd, value):
+        text = self.run_then_get(cmd)
+
+        self.assertIn("LIMIT must be 0 or more: {}".format(value), text)
+        self.assertNotIn("rows in set", text.split("get timeout")[0])

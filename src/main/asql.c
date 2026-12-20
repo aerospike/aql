@@ -41,11 +41,6 @@ typedef int (* op_fn)(asql_config* c, aconfig* ac);
 typedef aconfig* (* parse_fn)(tokenizer* tknzr);
 typedef void (* destroy_fn)(aconfig* ac);
 
-typedef struct asql_cmd_file_desc {
-	FILE* fp;
-	asql_config* c;
-} asql_cmd_file_desc;
-
 typedef struct {
 	char* cmd;
 	parse_fn fn;
@@ -234,45 +229,58 @@ parse_and_run(asql_config* c, char* cmd)
 	return true;
 }
 
+// Runs the file's commands. False if it can't be opened or read.
 bool
-parse_and_run_file(asql_cmd_file_desc* des)
+parse_and_run_file(asql_config* c, const char* fname)
 {
+	FILE* fp = fopen(fname, "r");
+	if (!fp) {
+		fprintf(stderr, "Error: cannot open file %s : %s\n", fname,
+				strerror(errno));
+		return false;
+	}
+
 	char* cmd = NULL;
-	des->c->base.echo = true;
+	size_t cmd_sz = 0;
+	bool ok = true;
+	c->base.echo = true;
 
-	while (1) {
+	while (true) {
+		errno = 0;
+		ssize_t ret = getline(&cmd, &cmd_sz, fp);
+		int read_errno = errno;
 
-		size_t cmd_sz;
-		int ret = (int)getline(&cmd, &cmd_sz, des->fp);
+		// A line that doesn't end in a newline because of a read error isn't run: it may be part of one.
+		if (ferror(fp) && (ret == -1 || cmd[ret - 1] != '\n')) {
+			fprintf(stderr, "Error: cannot read file %s : %s\n", fname,
+					strerror(read_errno ? read_errno : EIO));
+			ok = false;
+			break;
+		}
 
 		if (ret == -1) {
 			break;
 		}
 
-		if (!cmd)
-			continue;
+		// Strip the line ending only: a '\r' inside the line, as in a quoted value, is kept.
+		size_t clen = (size_t)ret;
 
-		int clen = (int)strlen(cmd);
-		if (clen < 2) {
-			free(cmd);
-			cmd = NULL;
+		while (clen > 0 && (cmd[clen - 1] == '\n' || cmd[clen - 1] == '\r')) {
+			cmd[--clen] = '\0';
+		}
+
+		if (clen == 0) {
 			continue;
 		}
 
-		cmd[clen - 1] = '\0'; // NULL the newline char
-
-		if (!parse_and_run_colon_delim(des->c, cmd)) {
+		if (!parse_and_run_colon_delim(c, cmd)) {
 			break;
 		}
-
-		free(cmd);
-		cmd = NULL;
 	}
 
-	if (cmd) {
-		free(cmd);
-	}
-	return true;
+	free(cmd);
+	fclose(fp);
+	return ok;
 }
 
 
@@ -283,23 +291,7 @@ parse_and_run_file(asql_cmd_file_desc* des)
 static int
 runfile(asql_config* c, aconfig* ac)
 {
-	char* fname = ((runfile_config*)ac)->fname;
-	FILE* fp = fopen(fname, "r");
-	if (!fp) {
-		fprintf(stderr, "Error: cannot open file %s : %s\n", fname,
-				strerror(errno));
-		return -1;
-	}
-
-	asql_cmd_file_desc des = {
-		.fp = fp,
-		.c = c
-	};
-
-	parse_and_run_file(&des);
-
-	fclose(fp);
-	return 0;
+	return parse_and_run_file(c, ((runfile_config*)ac)->fname) ? 0 : -1;
 }
 
 static aconfig*

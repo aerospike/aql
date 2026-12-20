@@ -19,11 +19,15 @@
 // Includes.
 //
 
+#include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <time.h>
 
 #include <aerospike/as_admin.h>
+#include <aerospike/as_key.h>
 #include <aerospike/as_string_builder.h>
+#include <aerospike/as_udf.h>
 
 #include <asql.h>
 #include <asql_tokenizer.h>
@@ -47,7 +51,7 @@
 extern void destroy_vector(as_vector* list, bool is_name);
 extern int destroy_aconfig(aconfig* ac);
 
-void strncpy_and_strip_quotes(char* to, const char* from, size_t size);
+static char* set_value(const char* cmd, const char* name);
 static bool is_quoted_literal(char* s);
 static bool check_illegal_characters(char* s);
 
@@ -60,7 +64,7 @@ static bool parse_ns_and_set(tokenizer* tknzr, char** ns, char** set);
 static bool parse_name_list(tokenizer* tknzr, as_vector* v, bool allow_empty);
 static bool parse_pkey(tokenizer* tknzr, asql_value* value);
 static bool parse_naked_name_list(tokenizer* tknzr, as_vector* v);
-static bool parse_skey(tokenizer* tknzr, asql_where* where, asql_where **where2);
+static bool parse_skey(tokenizer* tknzr, asql_where* where, asql_where **where2, bool* not_equality);
 static bool parse_in(tokenizer* tknzr, asql_name* itype);
 static char* parse_module(tokenizer* tknzr, bool filename_only);
 static char* parse_module_pathname(tokenizer* tknzr);
@@ -181,6 +185,7 @@ aql_parse_insert(tokenizer* tknzr)
 	if (p->key.type == AS_DOUBLE) {
 		char* err_msg = "PK cannot be floating point value";
 		g_renderer->render_error(-1, err_msg, NULL);
+		free(p);
 		goto ERROR;
 	}
 
@@ -321,8 +326,17 @@ aql_parse_desc(tokenizer* tknzr)
 		return NULL;
 	}
 
+	// The server's UDF file names are shorter, and the name goes into a fixed buffer.
+	if (strlen(filename) >= AS_UDF_FILE_NAME_SIZE) {
+		char err_msg[1024];
+		snprintf(err_msg, sizeof(err_msg), "Module name is too long: '%.900s'", filename);
+		g_renderer->render_error(-1, err_msg, NULL);
+		free(filename);
+		return NULL;
+	}
+
 	char infocmd[1024];
-	sprintf(infocmd, "udf-get:filename=%s\n", filename);
+	snprintf(infocmd, sizeof(infocmd), "udf-get:filename=%s\n", filename);
 	free(filename);
 
 	info_config* i = asql_info_config_create(ASQL_OP_DESC, strdup(infocmd), NULL, false);
@@ -388,13 +402,16 @@ aql_parserun_set(tokenizer* tknzr)
 	GET_NEXT_TOKEN_OR_ERROR(NULL);
 	char* name = strdup(tknzr->tok);
 
-	GET_NEXT_TOKEN_OR_ERROR(NULL);
-	char* value = tknzr->tok;
+	// The value is read whole from the command: the lexer splits a path such as /tmp/udf at each slash, and refuses
+	// characters such as ~. Its first token is only for an error message.
+	char* value = set_value(tknzr->ocmd, name);
+	get_next_token(tknzr);
 
-	if (! option_set(g_config, name, value)) {
+	if (! value || ! option_set(g_config, name, value)) {
 		predicting_parse_error(tknzr);
 	}
 
+	free(value);
 	free(name);
 	return NULL;
 }
@@ -451,38 +468,61 @@ map_enum_to_string(map_enum_string map[], int value)
 	return "unknown";
 }
 
-void
-strncpy_and_strip_quotes(char* to, const char* from, size_t size)
-{
-	size_t len = 0;
-	for (; len < size; len++) {
-		if (from[len] == '\0') {
-			break;
-		}
-	}
-	if (!len) {
-		return;
-	}
-	if (len > 2
-	        && ((from[0] == '\'' && from[len - 1] == '\'')
-	                || (from[0] == '\"' && from[len - 1] == '\"'))) {
-		memcpy(to, from + 1, len - 2);
-		to[len - 2] = '\0';
-		return;
-	}
-	if (len == size) {
-		len--;
-	}
-	memcpy(to, from, len);
-	to[len] = '\0';
-}
-
 
 
 
 //=========================================================
 // Local Helper.
 //
+
+// The text of a SET command after the setting's name, without the white space around it, and without the quotes
+// around a quoted value. NULL if there is none.
+static char*
+set_value(const char* cmd, const char* name)
+{
+	const char* space = " \t\n\r";
+	size_t name_len = strlen(name);
+
+	// The lexer read SET, then the name, with only white space before each.
+	cmd += strspn(cmd, space);
+
+	if (strncasecmp(cmd, "SET", 3) != 0) {
+		return NULL;
+	}
+
+	cmd += 3;
+	cmd += strspn(cmd, space);
+
+	if (strncmp(cmd, name, name_len) != 0) {
+		return NULL;
+	}
+
+	cmd += name_len;
+	cmd += strspn(cmd, space);
+
+	size_t len = strlen(cmd);
+
+	while (len > 0 && strchr(space, cmd[len - 1])) {
+		len--;
+	}
+
+	if (len == 0) {
+		return NULL;
+	}
+
+	// A quoted value loses its quotes. One that opens a quote and doesn't close it is refused, as the lexer refuses
+	// it, rather than stored with the quote.
+	if (cmd[0] == '\'' || cmd[0] == '"') {
+		if (len < 2 || cmd[len - 1] != cmd[0]) {
+			return NULL;
+		}
+
+		cmd++;
+		len -= 2;
+	}
+
+	return strndup(cmd, len);
+}
 
 static bool
 is_quoted_literal(char* s)
@@ -631,9 +671,16 @@ parse_value(char* s, asql_value* value)
 	}
 
 	char* endptr = 0;
+	errno = 0;
 	int64_t val = strtoll(s, &endptr, 0);
 
 	if (*endptr == 0) {
+		// A number beyond an int64 is ERANGE, and would be stored, or looked up, as INT64_MAX or INT64_MIN.
+		if (errno == ERANGE) {
+			fprintf(stderr, "Error!  Integer \"%s\" is outside the int64 range!\n", s);
+			return -2;
+		}
+
 		value->type = AS_INTEGER;
 		value->u.i64 = val;
 		return 0;
@@ -645,9 +692,16 @@ parse_value(char* s, asql_value* value)
 		return -2;
 	}
 
+	errno = 0;
 	double dbl = strtod(s, &endptr);
 
 	if (*endptr == 0) {
+		// A number beyond a double is ERANGE, and would be stored as an infinity.
+		if (errno == ERANGE && isinf(dbl)) {
+			fprintf(stderr, "Error!  Float \"%s\" is outside the double range!\n", s);
+			return -2;
+		}
+
 		value->type = AS_DOUBLE;
 		value->u.dbl = dbl;
 		return 0;
@@ -812,8 +866,10 @@ parse_pkey(tokenizer* tknzr, asql_value* value)
 	return true;
 }
 
+// False for a clause that doesn't parse. *not_equality is set when the second clause of a double WHERE fails
+// before its value: at its name, which the tokenizer runs into "b !" in "b != 3", or at an operator other than '='.
 static bool
-parse_skey(tokenizer* tknzr, asql_where* where, asql_where **where2)
+parse_skey(tokenizer* tknzr, asql_where* where, asql_where **where2, bool* not_equality)
 {
 	// SECONDARY INDEX QUERY
 	if (!parse_name(tknzr->tok, &where->ibname, false)) {
@@ -843,17 +899,24 @@ parse_skey(tokenizer* tknzr, asql_where* where, asql_where **where2)
 			return false;
 		}
 
-		*where2 = malloc(sizeof(asql_where));
+		// Zeroed, so a clause that stops part-way destroys cleanly: qtype NONE, type AS_UNDEF, no ibname.
+		*where2 = calloc(1, sizeof(asql_where));
+
+		if (*where2 == NULL) {
+			return false;
+		}
 
 		GET_NEXT_TOKEN_OR_GOTO(filter_error);
 		if (!parse_name(tknzr->tok, &(*where2)->ibname, false))
 		{
+			*not_equality = true;
 			return false;
 		}
 
 		GET_NEXT_TOKEN_OR_GOTO(filter_error);
 		if (strcmp(tknzr->tok, "="))
 		{
+			*not_equality = true;
 			return false;
 		}
 
@@ -1007,6 +1070,7 @@ parse_module_filename(tokenizer* tknzr)
 }
 
 // Parse expressions of the form:  CAST(<ValueString> AS <TypeName>)
+// On an error, the caller prints the syntax error.
 static int
 parse_cast_expression(tokenizer* tknzr, asql_value* value)
 {
@@ -1056,8 +1120,6 @@ parse_cast_expression(tokenizer* tknzr, asql_value* value)
 	return 0;
 
 parse_error:
-	predicting_parse_error(tknzr);
-
 	if (value_str) {
 		free(value_str);
 	}
@@ -1065,6 +1127,7 @@ parse_error:
 }
 
 // Parse expressions of the form:  <TypeName>(<ValueString>)
+// On an error, the caller prints the syntax error.
 static int
 parse_type_expression(tokenizer* tknzr, asql_value* value,
                            asql_value_type_t vtype)
@@ -1098,12 +1161,21 @@ parse_type_expression(tokenizer* tknzr, asql_value* value,
 	return 0;
 
 parse_error:
-	predicting_parse_error(tknzr);
 	if (value_str) {
 		free(value_str);
 	}
 
 	return -1;
+}
+
+// A LIMIT's value, and the value itself, which parse_limit allocates.
+static void
+free_limit(asql_value* value)
+{
+	if (value) {
+		asql_free_value(value);
+		free(value);
+	}
 }
 
 static bool
@@ -1115,15 +1187,24 @@ parse_limit(tokenizer* tknzr, asql_value **value)
 
 	GET_NEXT_TOKEN_OR_RETURN(false);
 	
-	*value = malloc(sizeof(asql_value));
+	// Zeroed, so a value that doesn't parse frees cleanly.
+	*value = calloc(1, sizeof(asql_value));
 
-	if (parse_expression(tknzr, *value)) {
-		asql_free_value(*value);
+	if (*value == NULL) {
+		return false;
+	}
+
+	if (parse_expression(tknzr, *value) || (*value)->type != AS_INTEGER) {
+		free_limit(*value);
 		*value = NULL;
 		return false;
 	}
 
-	if ((*value)->type != AS_INTEGER) {
+	// A scan's max_records is a uint64, so a negative LIMIT would be no limit there and none on a query.
+	if ((*value)->u.i64 < 0) {
+		fprintf(stderr, "LIMIT must be 0 or more: %lld\n", (long long)(*value)->u.i64);
+		free_limit(*value);
+		*value = NULL;
 		return false;
 	}
 
@@ -1285,21 +1366,24 @@ static aconfig* parse_query(tokenizer* tknzr, int type)
 	}
 	s->itype = itype;
 
-	if (!parse_skey(tknzr, &s->where, &s->where2)) {
+	bool not_equality = false;
+
+	if (!parse_skey(tknzr, &s->where, &s->where2, &not_equality)) {
 		get_next_token(tknzr);
 		
 		/*
 		 * If someone tried to type "BETWEEN a = 1 and b = 3 and . . ." or if 
-		 * there was an error parsing the double where clause like 
-		 * "a = 1 and b != 3" (!= not supported).
+		 * the double where clause's second operator isn't '=', as in
+		 * "a = 1 and b != 3" (!= not supported). Any other error in the second
+		 * clause, such as a cast that doesn't parse, gets the parse error.
 		 */
-		if (tknzr->tok && ((!strcasecmp(tknzr->tok, "AND") && s->where.qtype != ASQL_QUERY_TYPE_NONE) || s->where2 != NULL)) {
+		if (tknzr->tok && ((!strcasecmp(tknzr->tok, "AND") && s->where.qtype != ASQL_QUERY_TYPE_NONE) || not_equality)) {
 			fprintf(stderr, "Unsupported command format\n");
 			fprintf(stderr, "Double where clause only supports '=' expressions.\n");
 		} else {
 			predicting_parse_error(tknzr);
-			destroy_aconfig((aconfig*)s);
 		}
+		destroy_aconfig((aconfig*)s);
 		return NULL;
 	}
 
@@ -1343,7 +1427,7 @@ ERROR:
 		as_vector_destroy(params);
 	}
 
-	asql_free_value(limit);
+	free_limit(limit);
 
 	return NULL;
 }
@@ -1379,8 +1463,17 @@ parse_show_info(tokenizer* tknzr)
 				goto show_error;
 			}
 
+			// As queries refuse it; the name also goes into a fixed buffer.
+			if (strlen(ns) >= AS_NAMESPACE_MAX_SIZE) {
+				char err_msg[1024];
+				snprintf(err_msg, sizeof(err_msg), "Namespace name is too long: '%.900s'", ns);
+				g_renderer->render_error(-1, err_msg, NULL);
+				free(ns);
+				return NULL;
+			}
+
 			char infocmd[1024];
-			sprintf(infocmd, "sindex-list:ns=%s;\n", ns);
+			snprintf(infocmd, sizeof(infocmd), "sindex-list:ns=%s;\n", ns);
 
 			i = asql_info_config_create(ASQL_OP_SHOW, strdup(infocmd), NULL, false);
 

@@ -46,9 +46,11 @@ jobs:
       - name: Install bats
         env:
           BATS_VERSION: "1.11.0"
+          BATS_SHA256: "aeff09fdc8b0c88b3087c99de00cf549356d7a2f6a69e3fcec5e0e861d2f9063"
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 "https://github.com/bats-core/bats-core/archive/refs/tags/v${BATS_VERSION}.tar.gz" -o /tmp/bats.tgz
+          echo "${BATS_SHA256}  /tmp/bats.tgz" | sha256sum -c -
           tar -xzf /tmp/bats.tgz -C /tmp
           sudo "/tmp/bats-core-${BATS_VERSION}/install.sh" /usr/local
           bats --version
@@ -179,6 +181,96 @@ jobs:
           fi
           echo "Installer build succeeded:"
           find pkg/target -maxdepth 2 -name "*.${{ matrix.pkg }}" -type f
+
+      # Only the release workflow installs the package and compares what it declares with what aql loads, so
+      # check the declared OpenSSL here, on every push.
+      - name: Check the .${{ matrix.pkg }} declares the host's OpenSSL
+        run: |
+          set -euo pipefail
+          pkg=$(find pkg/target -maxdepth 2 -name "*.${{ matrix.pkg }}" -type f | head -1)
+          case "${{ matrix.pkg }}" in
+            deb)
+              depends=$(dpkg-deb -f "$pkg" Depends)
+              expected='libssl3 | libssl3t64'
+              ;;
+            rpm)
+              depends=$(rpm -qp --requires "$pkg")
+              expected='openssl-libs'
+              ;;
+          esac
+          echo "$depends"
+          if ! grep -qF "$expected" <<<"$depends"; then
+            echo "::error::$pkg doesn't declare $expected" >&2
+            exit 1
+          fi
+
+  # aql and the libraries the Makefile builds, under AddressSanitizer and
+  # LeakSanitizer, through the suites that start a server and the config file
+  # suite, against the newest Enterprise Edition release. A report fails the
+  # job even when every test passes: a test that expects aql to fail can't tell
+  # a crash or a leak from the failure it expects.
+  sanitizers:
+    name: AddressSanitizer and LeakSanitizer (server and config suites)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@fa2e9d605c4eeb9fcad4c99c224cee0c6c7f3594 # v2.16.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential autoconf automake libtool libssl-dev libreadline-dev zlib1g-dev libyaml-dev
+
+      - name: Get Python version from Pipfile
+        run: echo "PYTHON_VERSION=$(grep "python_version" Pipfile | cut -d '"' -f 2)" >> "$GITHUB_ENV"
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@3542bca2639a428e1796aaa6a2ffef0c0f575566 # v3.1.4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install pipenv
+          make init
+
+      # The flags take the place of the hardening flags, for aql and for each
+      # library the Makefile builds.
+      - name: Build with AddressSanitizer
+        run: make HARDENING_CFLAGS="-fsanitize=address -fno-omit-frame-pointer -g" HARDENING_LDFLAGS="-fsanitize=address"
+
+      # Each aql the tests run writes any report to a file of its own. A leak
+      # doesn't change aql's exit status (exitcode=0), so the tests see what
+      # aql does, and the next step fails the job on the report.
+      - name: Run the server and config suites
+        env:
+          AEROSPIKE_VERSION: latest
+          ASAN_OPTIONS: detect_leaks=1:log_path=${{ runner.temp }}/sanitizers/report
+          LSAN_OPTIONS: exitcode=0
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sanitizers"
+          mapfile -t suites < <(grep -l 'utils\.run_containers' test/*_test.py)
+          pipenv run pytest --disable-warnings "${suites[@]}" test/config_file_test.py
+
+      - name: Fail on any sanitizer report
+        if: always()
+        run: |
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/sanitizers/report.*)
+          if (( ${#reports[@]} )); then
+            cat "${reports[@]}"
+            echo "::error::aql wrote ${#reports[@]} sanitizer reports" >&2
+            exit 1
+          fi
+          echo "No sanitizer reports"
 
   # docker/docker-entrypoint.sh is the tools image's entrypoint. The release
   # workflow's docker smoke test is the only other thing that executes it, and

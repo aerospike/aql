@@ -8,6 +8,11 @@ BUILD_DEPS_AMAZON="readline which autoconf libtool flex openssl-devel zlib-devel
 BUILD_DEPS_UBUNTU="libreadline-dev flex autoconf automake libtool libyaml-dev zlib1g-dev"
 BUILD_DEPS_DEBIAN="libreadline-dev flex autoconf automake libtool libyaml-dev zlib1g-dev"
 
+# aql links readline and libyaml statically, so on EL and Amazon Linux, where
+# they're built here, they get the hardening that aql's own code gets. -fPIC
+# lets them link into a position-independent aql.
+STATIC_LIB_CFLAGS="-O2 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2"
+
 function build_readline_static() {
 	local RL_VERSION="8.2"
 	local RL_SHA256="3feb7171f16a84ee82ca18a36d7b9be109a52c04f492a053331d7d1095007c35"
@@ -16,7 +21,7 @@ function build_readline_static() {
 	echo "${RL_SHA256}  readline-${RL_VERSION}.tar.gz" | sha256sum -c -
 	tar -xzf "readline-${RL_VERSION}.tar.gz"
 	cd "readline-${RL_VERSION}"
-	./configure --prefix=/usr --includedir=/usr/include --libdir=/usr/lib64 CFLAGS="-fPIC"
+	./configure --prefix=/usr --includedir=/usr/include --libdir=/usr/lib64 CFLAGS="$STATIC_LIB_CFLAGS"
 	make -j"$(nproc)" SHLIB_LIBS="-lncurses -ltinfo"
 	make install
 	popd
@@ -25,14 +30,17 @@ function build_readline_static() {
 
 function build_libyaml_static() {
 	local LIBYAML_VERSION="0.2.5"
+	local LIBYAML_SHA256="c642ae9b75fee120b2d96c712538bd2cf283228d2337df2cf2988e3c02678ef4"
 	pushd /tmp
-	curl -sL "https://github.com/yaml/libyaml/releases/download/${LIBYAML_VERSION}/yaml-${LIBYAML_VERSION}.tar.gz" | tar xz
+	curl -fsSL --retry 3 "https://github.com/yaml/libyaml/releases/download/${LIBYAML_VERSION}/yaml-${LIBYAML_VERSION}.tar.gz" -o yaml.tar.gz
+	echo "${LIBYAML_SHA256}  yaml.tar.gz" | sha256sum -c -
+	tar -xzf yaml.tar.gz
 	cd "yaml-${LIBYAML_VERSION}"
-	./configure --prefix=/usr --enable-static
+	./configure --prefix=/usr --enable-static CFLAGS="$STATIC_LIB_CFLAGS"
 	make -j"$(nproc)"
 	make install
 	popd
-	rm -rf "/tmp/yaml-${LIBYAML_VERSION}"
+	rm -rf "/tmp/yaml-${LIBYAML_VERSION}" /tmp/yaml.tar.gz
 }
 
 function install_deps_debian12() {

@@ -190,11 +190,11 @@ def make_ca(dir: str, name: str) -> str:
     return os.path.join(dir, name + ".pem")
 
 
-def make_leaf(dir: str, name: str, ca: str, san: str) -> tuple[str, str]:
-    """An agent certificate issued by ca for the given subject alternative names."""
+def make_leaf(dir: str, name: str, ca: str, san: str, usage: str = "serverAuth") -> tuple[str, str]:
+    """A certificate issued by ca for the given subject alternative names."""
     ca_name = os.path.basename(ca)[:-len(".pem")]
     write(os.path.join(dir, name + ".ext"),
-          "basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName={}\n".format(san))
+          "basicConstraints=CA:FALSE\nextendedKeyUsage={}\nsubjectAltName={}\n".format(usage, san))
     openssl(dir, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + name,
             "-keyout", name + "-key.pem", "-out", name + ".csr")
     openssl(dir, "x509", "-req", "-days", "2", "-in", name + ".csr", "-CA", ca_name + ".pem",
@@ -913,9 +913,10 @@ class SecretAgentOptionTest(unittest.TestCase):
             "sa-ca-file in the [secret-agent] config section: cannot read file {}".format(self.missing), out
         )
 
-    def test_ca_file_kept_when_include_directory_file_has_a_rejected_cluster_key(self):
-        """asbackup's use-services-alternate in a shared astools.conf skips the file in aql, but its
-        agent section still applies."""
+    def test_include_directory_file_with_a_rejected_cluster_key_stops(self):
+        """asbackup's use-services-alternate in a shared astools.conf skipped the file in aql, and its agent section
+        still applied. Any error in a file in an include directory now stops aql, before the agent is asked, as the
+        key does in a default or named file (TOOLS-4794)."""
         port, requests = self.answering_agent()
         directory = self.include_directory(
             {
@@ -926,7 +927,10 @@ class SecretAgentOptionTest(unittest.TestCase):
         )
         rc, out = self.run_with_include_directory(directory, port)
 
-        self.assert_ca_file_applied(requests, rc, out)
+        self.assertEqual(rc, 255, out)
+        self.assertEqual(requests, [])
+        self.assertIn("Unknown parameter `use-services-alternate` in `cluster` section", out)
+        self.assertNotIn(CONNECT_FAILED, out)
 
     def test_symlinked_include_directory_file_is_read(self):
         port, requests = self.answering_agent()
@@ -937,49 +941,89 @@ class SecretAgentOptionTest(unittest.TestCase):
 
         self.assert_ca_file_applied(requests, rc, out)
 
-    def test_link_to_a_directory_is_not_followed(self):
-        """Following a link loop would read the same files again at every level, until the path holds
-        too many links and a warning is printed."""
+    def test_link_loop_is_read_once(self):
+        """A link to a directory is followed, and a directory is read once, so a link loop ends (TOOLS-4794). It was
+        not followed, so a link to a directory with settings was neither read nor recorded."""
         port, requests = self.answering_agent()
         directory = self.include_directory({"agent.conf": "[secret-agent]\nsa-port = {}\n".format(port)})
+        os.symlink(os.path.join(directory, "missing.conf"), os.path.join(directory, "bad.conf"))
         os.symlink(directory, os.path.join(directory, "loop"))
+        os.symlink(directory, os.path.join(directory, "again"))
+        config = self.config(
+            '[cluster]\nuser = "admin"\npassword = "secrets:aql:pw"\n[include]\ndirectory = "{}"\n'.format(directory)
+        )
+        rc, out = run([], config=config, timeout=30)
+
+        self.assertNotIn("cannot read config file", out)
+        self.assertEqual(out.count("Skipped config file {}: No such file or directory\n".format(
+            os.path.join(directory, "bad.conf"))), 1, out)
+
+    def test_kubernetes_style_mount(self):
+        """A ConfigMap or Secret mount: the files are links into "..data", a link to a "..<timestamp>" directory,
+        and a link to /dev/null turns a file off. Nothing goes unread, so secrets are fetched."""
+        port, requests = self.answering_agent()
+        directory = self.include_directory({})
+        os.mkdir(os.path.join(directory, "..2026_12_17"))
+        write(os.path.join(directory, "..2026_12_17", "agent.conf"), "[secret-agent]\nsa-port = {}\n".format(port))
+        os.symlink("..2026_12_17", os.path.join(directory, "..data"))
+        os.symlink("..data/agent.conf", os.path.join(directory, "agent.conf"))
+        os.symlink("/dev/null", os.path.join(directory, "off.conf"))
         config = self.config(
             '[cluster]\nuser = "admin"\npassword = "secrets:aql:pw"\n[include]\ndirectory = "{}"\n'.format(directory)
         )
         rc, out = run([], config=config, timeout=30)
 
         self.assert_resolved_by(requests, rc, out)
-        self.assertNotIn("cannot read config file", out)
         self.assertNotIn("Skipped", out)
 
-    def run_with_home(self, args: list[str]) -> str:
+    def test_link_to_a_directory_outside_is_read(self):
+        """Its settings apply: here a CA file, which fails the fetch before any request."""
+        port, requests = self.answering_agent()
+        outside = self.include_directory({"agent.conf": '[secret-agent]\nsa-ca-file = "{}"\n'.format(self.missing)})
+        directory = self.include_directory({})
+        os.symlink(outside, os.path.join(directory, "more"))
+        rc, out = self.run_with_include_directory(directory, port)
+
+        self.assert_ca_file_applied(requests, rc, out)
+
+    def run_with_home(self, args: list[str]) -> tuple[int, str]:
         with mock.patch.dict(os.environ, {"HOME": self.dir}):
             out = utils.run_aql(args + ["-U", "admin", "-P", "literal"] + UNREACHABLE)
 
-        return out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
+        return out.returncode, out.stdout.decode(errors="replace") + out.stderr.decode(errors="replace")
 
     @parameterized.expand([("config_file", "--config-file"), ("only_config_file", "--only-config-file")])
-    def test_missing_named_config_file_is_reported(self, _, opt):
-        """The file the user named may have held the agent's CA file, so it is not skipped silently."""
+    def test_missing_named_config_file_stops(self, _, opt):
+        """The file the user named may have held the agent's CA file, so aql stops before using the password."""
         missing = os.path.join(self.dir, "missing.conf")
-        out = self.run_with_home([opt, missing])
+        rc, out = self.run_with_home([opt, missing])
 
-        self.assertIn("Warning: cannot read config file {}: No such file or directory\n".format(missing), out)
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("Error: cannot read config file {}: No such file or directory\n".format(missing), out)
+        self.assertNotIn(CONNECT_FAILED, out)
 
     def test_missing_default_config_file_is_not_reported(self):
-        out = self.run_with_home(["--config-file", self.config("")])
+        rc, out = self.run_with_home(["--config-file", self.config("")])
 
         self.assertNotIn("cannot read config file", out)
 
     @unittest.skipIf(os.geteuid() == 0, "root can read any file")
     def test_unreadable_config_file_is_reported(self):
-        port, _ = self.answering_agent()
+        port, requests = self.answering_agent()
         directory = self.include_directory({})
         path = os.path.join(directory, "agent.conf")
         write(path, '[secret-agent]\nsa-ca-file = "{}"\n'.format(self.missing), mode=0o000)
         rc, out = self.run_with_include_directory(directory, port)
 
-        self.assertIn("Warning: cannot read config file {}: Permission denied\n".format(path), out)
+        self.assertIn("Skipped config file {}: Permission denied\n".format(path), out)
+        self.assertIn(
+            "password in config file: not asking the secret agent for secrets:aql:pw, because config file {} "
+            "was skipped\n".format(path),
+            out,
+        )
+        self.assertEqual(requests, [])
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn(CONNECT_FAILED, out)
 
     def test_tls_keyfile_password_not_fetched_without_tls(self):
         """The key is never used without --tls-enable, so an agent outage must not fail the run."""
@@ -1205,6 +1249,8 @@ class SecretAgentOptionTest(unittest.TestCase):
             " Aerospike Secret Agent used for 'secrets:<resource>:<key>' passwords.\n"
             " In a config file, set these in the [secret-agent] section as sa-address,\n"
             " sa-port, sa-timeout and sa-ca-file.\n"
+            " With --instance, a [secret-agent_<instance>] section replaces [secret-agent]\n"
+            " whole: none of its keys are kept, so repeat each one, sa-ca-file above all.\n"
             " --sa-address=HOST\n",
             out,
         )

@@ -16,7 +16,7 @@ bats .github/bin/test/test_execute.bats
 ```
 
 `test_execute.sh` is the same checks without bats; both share the assertions in
-`version_lib.sh`.
+`version_lib.sh`, and the package and OpenSSL checks in `package_lib.sh`.
 
 Both accept `EXPECTED_VERSION` to verify a package built from a revision other than the
 checkout you run them from. CI sets it to the workflow's `BUILD_VERSION`, which on a dev

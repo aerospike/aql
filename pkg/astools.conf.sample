@@ -114,7 +114,9 @@
 # Used by asadm, aql and asconfig, and by the standalone asbackup and
 # asrestore, to fetch values given as "secrets:<resource>:<key>". With
 # --instance, a [secret-agent_<instance>] section in the same file replaces
-# this one if it exists.
+# this one if it exists. None of this section's keys carry over, so repeat
+# each one the instance needs, sa-ca-file above all: without it the request
+# goes to the agent without TLS.
 #
 # Keys merge one at a time across config files, and a later file wins. A later
 # sa-address still uses an earlier file's sa-ca-file, and a later
@@ -142,6 +144,13 @@
                                     # if connecting to large size cluster
 # outputmode = "table"              # Can be one of the json/table/raw/mute
 # outputtypes = true                # Prints the bin type (map/list/sorted map)
+# blob-limit = 32                   # Shows at most this many bytes of a blob in
+                                    # table and raw output; 0 shows them all.
+                                    # Default: 32 at a terminal, otherwise 0
+# fail-on-skipped = false           # Stops aql when a default config file or
+                                    # a file in an include directory can't be
+                                    # read. aql otherwise goes on without its
+                                    # settings: TLS settings in it are lost.
 # timeout = 1000                    # in ms for all request
 # socket-timeout = 1000             # in ms for all request
 # udfuser = "/opt/aerospike/usr"
