@@ -11,33 +11,36 @@ git clone --recursive git@github.com:aerospike/aql.git
 
 ## Installing Dependencies
 
-### Ubuntu 20 and Debian 10
+To run aql, install the `aerospike-tools` package or the aql package for your OS. These dependencies are for building aql from source. [.github/bin/install_deps.sh](.github/bin/install_deps.sh) installs the exact set the release packages are built with.
+
+aql links libyaml statically, so the build needs `libyaml.a`. flex generates the SQL lexer from `src/main/sql-lexer.l`.
+
+### Debian 12 and 13, Ubuntu 22.04, 24.04 and 26.04
 ```
-sudo apt-get install libreadline8 libreadline-dev flex
+sudo apt-get install build-essential autoconf automake libtool flex libreadline-dev libyaml-dev libssl-dev zlib1g-dev
 ```
 
-### Ubuntu 18 and Debian 9
+### Red Hat Enterprise Linux 8, 9 and 10, Amazon Linux 2023
 ```
-sudo apt-get install libreadline7 libreadline-dev flex
-```
-
-### Debian 8
-```
-sudo apt-get install libreadline6 libreadline-dev flex
+sudo dnf install gcc make autoconf automake libtool flex readline-devel ncurses-devel openssl-devel zlib-devel which tar gzip diffutils
 ```
 
-### Red Hat Enterprise Linux and CentOS 7+ or Oracle Linux (Using Curl)
+On RHEL, flex is in the AppStream repository.
+
+`libyaml-devel` has no static library, so build libyaml from source:
 ```
-yum -y install readline readline-devel flex which
+curl -fLO https://github.com/yaml/libyaml/releases/download/0.2.5/yaml-0.2.5.tar.gz
+tar -xzf yaml-0.2.5.tar.gz
+cd yaml-0.2.5
+./configure --prefix=/usr --disable-shared CFLAGS="-O2 -fPIC"
+make
+sudo make install
 ```
 
-### MacOS
+### macOS
 ```
-brew install automake libtool
+brew install automake libtool libyaml
 ```
-
-### C client Dependencies
-* Install the prerequisites of the C client, as described in its [repo's README](https://github.com/aerospike/aerospike-client-c?tab=readme-ov-file#build-prerequisites).
 
 ## Building AQL
 ```
