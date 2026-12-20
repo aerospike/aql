@@ -38,6 +38,8 @@ DELETE FROM test.users WHERE PK = 'u1'
 
 `SET OUTPUT JSON`, or `-o json`, prints records as JSON.
 
+The [aql documentation](https://aerospike.com/docs/database/tools/aql/) covers every command, setting and option.
+
 ## Cloning the repo
 ```
 git clone --recursive git@github.com:aerospike/aql.git
