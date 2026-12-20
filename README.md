@@ -1,8 +1,42 @@
 # Aerospike Quick Look (Deprecated)
 
 A SQL-like command-line interface (aql) used to browse data stored in Aerospike database.
-The aql tool is deprecated and scheduled to be removed from the Aerospike tools package.  No new features will be added to aql. Data browsing alternatives include the [Aerospike JDBC driver](https://github.com/aerospike/aerospike-jdbc).
+The aql tool is deprecated and scheduled to be removed from the Aerospike tools package.  No new features will be added to aql. Data browsing alternatives include [Aerospike Voyager](https://aerospike.com/docs/database/tools/voyager/) and the [Aerospike JDBC driver](https://github.com/aerospike/aerospike-jdbc).
 
+## Downloading aql
+
+Download aql for your OS from [aerospike.com/download/tools/aerospike_aql](https://aerospike.com/download/tools/aerospike_aql/). It's also in the Aerospike Tools package. You need to build aql only to change it.
+
+## Reading and writing records
+
+Connect with `aql -h <host> -p <port>`, adding `-U <user>` when the cluster has security enabled. Run one command with `-c`, a file of commands with `-f`, or type commands at the `aql>` prompt. `aql --help` lists every command.
+
+The examples use the namespace `test` and the set `users`.
+
+**Create** a record by its primary key (PK). Strings take quotes, numbers don't, and `LIST()`, `MAP()` and `JSON()` take a JSON value:
+```
+INSERT INTO test.users (PK, name, age, tags) VALUES ('u1', 'Ana', 34, LIST('["admin", "ops"]'))
+```
+
+**Read** one record by its key, scan the set, or query a bin that has a secondary index:
+```
+SELECT * FROM test.users WHERE PK = 'u1'
+SELECT name, age FROM test.users LIMIT 10
+SELECT * FROM test.users WHERE age BETWEEN 30 AND 40
+```
+aql doesn't create indexes. Create one with asadm: `asadm --enable -e "manage sindex create integer idx_age ns test set users bin age"` (`numeric` before Database 8.2).
+
+**Update** a record by inserting to its key again. The bins you name are written and the others are kept. `NULL` removes a bin:
+```
+INSERT INTO test.users (PK, age, tags) VALUES ('u1', 35, NULL)
+```
+
+**Delete** a record by its key:
+```
+DELETE FROM test.users WHERE PK = 'u1'
+```
+
+`SET OUTPUT JSON`, or `-o json`, prints records as JSON.
 
 ## Cloning the repo
 ```
@@ -11,7 +45,7 @@ git clone --recursive git@github.com:aerospike/aql.git
 
 ## Installing Dependencies
 
-To run aql, install the `aerospike-tools` package or the aql package for your OS. These dependencies are for building aql from source. [.github/bin/install_deps.sh](.github/bin/install_deps.sh) installs the exact set the release packages are built with.
+To run aql, [download it](#downloading-aql). These dependencies are for building aql from source. [.github/bin/install_deps.sh](.github/bin/install_deps.sh) installs the exact set the release packages are built with.
 
 aql links libyaml statically, so the build needs `libyaml.a`. flex generates the SQL lexer from `src/main/sql-lexer.l`.
 
