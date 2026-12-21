@@ -1,8 +1,44 @@
 # Aerospike Quick Look (Deprecated)
 
 A SQL-like command-line interface (aql) used to browse data stored in Aerospike database.
-The aql tool is deprecated and scheduled to be removed from the Aerospike tools package.  No new features will be added to aql. Data browsing alternatives include the [Aerospike JDBC driver](https://github.com/aerospike/aerospike-jdbc).
+The aql tool is deprecated and scheduled to be removed from the Aerospike tools package.  No new features will be added to aql. Data browsing alternatives include [Aerospike Voyager](https://aerospike.com/docs/database/tools/voyager/) and the [Aerospike JDBC driver](https://github.com/aerospike/aerospike-jdbc).
 
+## Downloading aql
+
+Download aql for your OS from [aerospike.com/download/tools/aerospike_aql](https://aerospike.com/download/tools/aerospike_aql/). It's also in the Aerospike Tools package. You need to build aql only to change it.
+
+## Reading and writing records
+
+Connect with `aql -h <host> -p <port>`, adding `-U <user>` when the cluster has security enabled. Run one command with `-c`, a file of commands with `-f`, or type commands at the `aql>` prompt. `aql --help` lists every command.
+
+The examples use the namespace `test` and the set `users`.
+
+**Create** a record by its primary key (PK). Strings take quotes, numbers don't, and `LIST()`, `MAP()` and `JSON()` take a JSON value:
+```
+INSERT INTO test.users (PK, name, age, tags) VALUES ('u1', 'Ana', 34, LIST('["admin", "ops"]'))
+```
+
+**Read** one record by its key, scan the set, or query a bin that has a secondary index:
+```
+SELECT * FROM test.users WHERE PK = 'u1'
+SELECT name, age FROM test.users LIMIT 10
+SELECT * FROM test.users WHERE age BETWEEN 30 AND 40
+```
+aql doesn't create indexes. Create one with asadm: `asadm --enable -e "manage sindex create integer idx_age ns test set users bin age"` (`numeric` before Database 8.2).
+
+**Update** a record by inserting to its key again. The bins you name are written and the others are kept. `NULL` removes a bin:
+```
+INSERT INTO test.users (PK, age, tags) VALUES ('u1', 35, NULL)
+```
+
+**Delete** a record by its key:
+```
+DELETE FROM test.users WHERE PK = 'u1'
+```
+
+`SET OUTPUT JSON`, or `-o json`, prints records as JSON.
+
+The [aql documentation](https://aerospike.com/docs/database/tools/aql/) covers every command, setting and option.
 
 ## Cloning the repo
 ```
@@ -11,33 +47,38 @@ git clone --recursive git@github.com:aerospike/aql.git
 
 ## Installing Dependencies
 
-### Ubuntu 20 and Debian 10
+To run aql, [download it](#downloading-aql). These dependencies are for building aql from source. [.github/bin/install_deps.sh](.github/bin/install_deps.sh) installs the exact set the release packages are built with.
+
+aql links libyaml statically, so the build needs `libyaml.a`. flex generates the SQL lexer from `src/main/sql-lexer.l`.
+
+### Debian 12 and 13, Ubuntu 22.04, 24.04 and 26.04
 ```
-sudo apt-get install libreadline8 libreadline-dev flex
+sudo apt-get install build-essential autoconf automake libtool flex libreadline-dev libyaml-dev libssl-dev zlib1g-dev
 ```
 
-### Ubuntu 18 and Debian 9
+### Red Hat Enterprise Linux 8, 9 and 10, Amazon Linux 2023
 ```
-sudo apt-get install libreadline7 libreadline-dev flex
-```
-
-### Debian 8
-```
-sudo apt-get install libreadline6 libreadline-dev flex
+sudo dnf install gcc make autoconf automake libtool flex readline-devel ncurses-devel openssl-devel zlib-devel which tar gzip diffutils
 ```
 
-### Red Hat Enterprise Linux and CentOS 7+ or Oracle Linux (Using Curl)
+On RHEL, flex is in the AppStream repository.
+
+`libyaml-devel` has no static library, so build libyaml from source:
 ```
-yum -y install readline readline-devel flex which
+curl -fLO https://github.com/yaml/libyaml/releases/download/0.2.5/yaml-0.2.5.tar.gz
+tar -xzf yaml-0.2.5.tar.gz
+cd yaml-0.2.5
+./configure --prefix=/usr --disable-shared CFLAGS="-O2 -fPIC"
+make
+sudo make install
 ```
 
-### MacOS
-```
-brew install automake libtool
-```
+`readline-devel` has no static library either, so this build links the host's `libreadline.so`. That's fine for running aql on the machine that built it. The release packages link readline statically: `build_readline_static` in [install_deps.sh](.github/bin/install_deps.sh) builds it.
 
-### C client Dependencies
-* Install the prerequisites of the C client, as described in its [repo's README](https://github.com/aerospike/aerospike-client-c?tab=readme-ov-file#build-prerequisites).
+### macOS
+```
+brew install automake libtool libyaml
+```
 
 ## Building AQL
 ```
