@@ -73,6 +73,8 @@ make
 sudo make install
 ```
 
+`readline-devel` has no static library either, so this build links the host's `libreadline.so`. That's fine for running aql on the machine that built it. The release packages link readline statically: `build_readline_static` in [install_deps.sh](.github/bin/install_deps.sh) builds it.
+
 ### macOS
 ```
 brew install automake libtool libyaml
