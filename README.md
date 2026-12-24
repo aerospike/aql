@@ -82,9 +82,10 @@ brew install automake libtool libyaml
 
 ## Building AQL
 ```
-make clean
+make cleanall
 make
 ```
+`make cleanall` also removes the libraries built from `modules/` and `toml/`. make doesn't rebuild most of them when a submodule or a build flag changes, so use it after updating the source. When only aql's own code has changed, `make clean` is enough.
 
 The aql binary will be in
 
