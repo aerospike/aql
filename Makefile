@@ -297,6 +297,7 @@ tags etags:
 	etags `find . $(JANSSON_PATH) -name "*.[chl]"`
 
 # jansson's own clean target can't run: make deletes the configure script it needs after each build (.INTERMEDIATE).
+# Its Makefile goes too, if a hand-run configure or a killed make left it: with it there, make doesn't run configure.
 .PHONY: cleanmodules
 cleanmodules:
 	$(MAKE) -C $(CLIENT_PATH) clean
@@ -304,7 +305,7 @@ cleanmodules:
 	$(MAKE) -C toml clean
 	$(MAKE) -C $(LUA_PATH) clean
 	rm -rf $(JANSSON_PATH)/src/.libs
-	rm -f $(JANSSON_PATH)/src/*.o $(JANSSON_PATH)/src/*.lo $(JANSSON_PATH)/src/*.la $(JANSSON_PATH)/src/Makefile
+	rm -f $(JANSSON_PATH)/src/*.o $(JANSSON_PATH)/src/*.lo $(JANSSON_PATH)/src/*.la $(JANSSON_PATH)/src/Makefile $(JANSSON_PATH)/Makefile
 
 E2E_TEST_CMD = pytest --disable-warnings --ignore=test/fips_test.py test/
 FIPS_TEST_CMD = pytest --disable-warnings test/fips_test.py

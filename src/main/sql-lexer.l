@@ -1,5 +1,5 @@
 %{
-// Copyright 2015 Aerospike
+// Copyright 2012 Aerospike
 // SPDX-License-Identifier: Apache-2.0
 
 /*

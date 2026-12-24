@@ -58,7 +58,7 @@ jobs:
       - name: Test pkg_release.sh
         run: bats .github/bin/test/pkg_release.bats
 
-      - name: Test build_package.sh's hardening check
+      - name: Test build_package.sh's checks
         run: bats .github/bin/test/assert_hardening.bats
 
       # The .deb/.rpm legs below only count that a package appeared; nothing
@@ -206,6 +206,31 @@ jobs:
             echo "::error::$pkg doesn't declare $expected" >&2
             exit 1
           fi
+
+      # Levels 2 and 3 leave the same symbols, so build_package.sh's check can't tell which one a build got.
+      - name: Check the FORTIFY_SOURCE level
+        run: |
+          set -euo pipefail
+          # -B prints the compile line although libtoml.a is already built.
+          flags=$(make -Bn toml)
+          if ! grep -q -- -fstack-protector-strong <<<"$flags"; then
+            echo "::error::make -Bn toml doesn't show the hardening flags" >&2
+            exit 1
+          fi
+          case "${{ matrix.distro }}" in
+            ubuntu*)
+              if grep -q _FORTIFY_SOURCE <<<"$flags"; then
+                echo "::error::the Makefile sets _FORTIFY_SOURCE, which replaces the compiler's own level 3" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              if ! grep -q -- -D_FORTIFY_SOURCE=2 <<<"$flags"; then
+                echo "::error::the Makefile doesn't set _FORTIFY_SOURCE=2, and this compiler sets no level" >&2
+                exit 1
+              fi
+              ;;
+          esac
 
       # Last, since it removes what the build made. A library that survives is one a build with other flags would link.
       - name: Check make cleanmodules removes every library

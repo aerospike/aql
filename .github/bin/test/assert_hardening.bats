@@ -4,7 +4,8 @@
 #
 # Tests for build_package.sh's assert_hardening, which stops a Linux package
 # build when aql, or a static library it links, wasn't built with the hardening
-# flags.
+# flags, and for its assert_dynamic_deps, which stops one when aql loads a
+# library the packages don't allow.
 #
 # readelf, nm, uname and make are stubs, so these need no build and run on every
 # push. The packages built in build-check.yml run the real thing.
@@ -26,17 +27,19 @@ STUB
 #!/usr/bin/env bash
 case "$1" in
   -hW) echo "  Type:                              ${ELF_TYPE:-DYN (Position-Independent Executable file)}" ;;
-  -lW) echo "  GNU_RELRO      0x0fd000" ;;
+  -lW) echo "  ${ELF_SEGMENT:-GNU_RELRO}      0x0fd000" ;;
   -dW) echo " 0x000000006ffffffb (FLAGS_1)            Flags: ${ELF_FLAGS:-NOW PIE}" ;;
+  -d) printf ' 0x0000000000000001 (NEEDED)             Shared library: [%s]\n' $ELF_NEEDED ;;
 esac
 STUB
   # Each library's undefined symbols are in a file named for it, or in "default".
+  # Objects are aql's own, in "aql", or the C client's own, in "client".
   cat >"$STUBS/nm" <<'STUB'
 #!/usr/bin/env bash
 shift
 for file; do
   name=$(basename "$file")
-  [[ "$file" == *.o ]] && name=aql
+  case "$file" in modules/c-client/*.o) name=client ;; *.o) name=aql ;; esac
   if [[ -e "$SYMBOLS/$name.missing" ]]; then
     echo "nm: '$file': No such file" >&2
     exit 1
@@ -54,6 +57,8 @@ platform() {
   export PLATFORM="$1"
   mkdir -p "target/$PLATFORM/bin" "target/$PLATFORM/obj"
   touch "target/$PLATFORM/obj/main.o"
+  mkdir -p "modules/c-client/target/$PLATFORM/obj/aerospike"
+  touch "modules/c-client/target/$PLATFORM/obj/aerospike/aerospike.o"
   # As GNU ld writes it.
   cat >"target/$PLATFORM/bin/aql.map" <<MAP
 Archive member included to satisfy reference by file (symbol)
@@ -80,7 +85,7 @@ libssl.so.3                   ./modules/c-client/target/$PLATFORM/lib/libaerospi
 
 Memory Configuration
 
-LOAD /somewhere/libnotlinked.a(x.o)
+/somewhere/libnotlinked.a(x.o)
 MAP
 }
 
@@ -125,6 +130,27 @@ assert_hardening() {
     # and no other
     [ "$(grep -cE "has no stack|isn't built with" <<<"$output")" -eq 2 ]
   done
+}
+
+@test "the C client's own objects are checked, since libaerospike.a also holds other libraries' objects" {
+  local dir="modules/c-client/target/Linux-x86_64/obj/aerospike"
+  unhardened >"$SYMBOLS/client"
+  assert_hardening
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$dir has no stack protection"* ]]
+  [[ "$output" == *"$dir isn't built with FORTIFY_SOURCE"* ]]
+
+  # with no objects there's nothing to show it's hardened
+  rm "$dir"/*
+  assert_hardening
+  [ "$status" -ne 0 ]
+}
+
+@test "what failed is at the end of the log, after the symbols that set -x prints" {
+  unhardened >"$SYMBOLS/aql"
+  run bash -c 'source "$1"; assert_hardening' _ "$BUILD_PACKAGE"
+  [ "$status" -ne 0 ]
+  [[ "$(tail -n 5 <<<"$output")" == *"target/Linux-x86_64/obj has no stack protection"* ]]
 }
 
 @test "the Secret Agent client needs stack protection, but no FORTIFY_SOURCE check" {
@@ -174,6 +200,30 @@ assert_hardening() {
   ELF_FLAGS="PIE" assert_hardening
   [ "$status" -ne 0 ]
   [[ "$output" == *"aql isn't linked with full RELRO"* ]]
+
+  ELF_SEGMENT="LOAD" assert_hardening
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"aql isn't linked with full RELRO"* ]]
+}
+
+@test "a library that isn't on the list of allowed ones fails, by name" {
+  export ENV_DISTRO=el10 ELF_NEEDED="libc.so.6 libreadline.so.8"
+  run bash -c 'source "$1"; set +x; assert_dynamic_deps' _ "$BUILD_PACKAGE"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"unexpected dynamic dependency libreadline.so.8"* ]]
+  [[ "$output" != *"unexpected dynamic dependency libc.so.6"* ]]
+}
+
+# grep -q exits at a match. When it read the list from a pipe, the rest of the list could then fail to be
+# written, and pipefail made that a failed check, once in a while. A slow printf makes it every time.
+@test "an allowed library passes, however slowly the list is written" {
+  export ENV_DISTRO=el10 ELF_NEEDED="libc.so.6 libpthread.so.0 libcrypto.so.3"
+  run bash -c '
+    source "$1"
+    set +x
+    printf() { local arg; for arg in "${@:2}"; do builtin printf "$1" "$arg"; sleep 0.02; done; }
+    assert_dynamic_deps' _ "$BUILD_PACKAGE"
+  [ "$status" -eq 0 ]
 }
 
 @test "build_packages cleans the modules before it builds" {
