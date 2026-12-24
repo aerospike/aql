@@ -30,7 +30,7 @@ defaults:
 
 jobs:
   naming-scripts:
-    name: Naming scripts (pkg_release)
+    name: Packaging scripts (bats)
     runs-on: ubuntu-24.04
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -57,6 +57,9 @@ jobs:
 
       - name: Test pkg_release.sh
         run: bats .github/bin/test/pkg_release.bats
+
+      - name: Test build_package.sh's hardening check
+        run: bats .github/bin/test/assert_hardening.bats
 
       # The .deb/.rpm legs below only count that a package appeared; nothing
       # asserts the NAME. Assert it here, where the expected name is derived
@@ -201,6 +204,17 @@ jobs:
           echo "$depends"
           if ! grep -qF "$expected" <<<"$depends"; then
             echo "::error::$pkg doesn't declare $expected" >&2
+            exit 1
+          fi
+
+      # Last, since it removes what the build made. A library that survives is one a build with other flags would link.
+      - name: Check make cleanmodules removes every library
+        run: |
+          set -euo pipefail
+          make cleanmodules
+          left=$(find modules toml -name '*.a')
+          if [[ -n "$left" ]]; then
+            echo "::error::make cleanmodules left: $left" >&2
             exit 1
           fi
 

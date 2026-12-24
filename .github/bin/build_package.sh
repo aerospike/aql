@@ -57,19 +57,39 @@ function assert_system_openssl() {
 	return $fail
 }
 
+# Prints the static libraries whose code is in aql and that were built here, one a
+# line: those in the linker's map, and the three that the C client's build copies
+# into libaerospike.a. The distro's and the compiler's own aren't ours to harden.
+function static_libraries() {
+	local map="$1" platform="$2"
+	local client=modules/c-client
+	{
+		# "path/libx.a(member.o)" starts a line in the list of members that opens the map.
+		# On Ubuntu a list of shared libraries follows, with such names later in its lines.
+		awk '/^Archive member included/ { list = 1; next }
+			/^(Discarded input sections|Memory Configuration|There are no discarded)/ { exit }
+			list && /^[^ \t]+\.a\(/ { sub(/\(.*/, ""); print }' "$map"
+		echo "$client/modules/common/target/$platform/lib/libaerospike-common.a"
+		echo "$client/modules/mod-lua/target/$platform/lib/libmod_lua.a"
+		echo "$client/modules/lua/liblua.a"
+	} | # gcc may name a library in /usr/lib64 by way of its own directory: resolve each "dir/.."
+		sed -E -e ':up' -e 's#/[^/]*[^/.]/\.\./#/#' -e 't up' -e 's#^\./##' |
+		grep -vE '/[a-z0-9_]+-linux-gnu/|/lib/gcc/|/libc_nonshared\.a$' | sort -u
+}
+
 # Fails unless aql is position independent, resolves and write-protects its
-# relocations at startup, and has stack protection and FORTIFY_SOURCE checks,
-# in its own code and in the C client's.
+# relocations at startup, and has stack protection and FORTIFY_SOURCE checks, in
+# its own code and in each static library built here.
 function assert_hardening() {
 	local platform
 	platform="$(uname -s)-$(uname -m)"
 	local bin="target/$platform/bin/aql"
-	local header segments dynamic symbols client fail=0
+	local objects="target/$platform/obj"
+	local header segments dynamic libraries lib symbols fail=0
 
 	header=$(readelf -hW "$bin")
 	segments=$(readelf -lW "$bin")
 	dynamic=$(readelf -dW "$bin")
-	symbols=$(readelf --dyn-syms -W "$bin")
 
 	if ! grep -qE 'Type: +DYN' <<<"$header"; then
 		echo "aql isn't a position-independent executable" >&2
@@ -79,26 +99,43 @@ function assert_hardening() {
 		echo "aql isn't linked with full RELRO" >&2
 		fail=1
 	fi
-	if ! grep -q __stack_chk_fail <<<"$symbols"; then
-		echo "aql has no stack protection" >&2
-		fail=1
-	fi
-	# On arm64, glibc also exports __stack_chk_guard, which isn't a FORTIFY_SOURCE check.
-	if ! grep -qE '__[a-z]+_chk' <<<"$(grep -vE '__stack_chk_(fail|guard)' <<<"$symbols")"; then
-		echo "aql isn't built with FORTIFY_SOURCE" >&2
-		fail=1
-	fi
 
-	# The binary's symbols can't show which objects have the checks, so look at
-	# the client's library.
-	client=$(nm -u "modules/c-client/target/$platform/lib/libaerospike.a" 2>/dev/null)
-	if ! grep -q __stack_chk_fail <<<"$client"; then
-		echo "the C client has no stack protection" >&2
-		fail=1
-	fi
-	if ! grep -qE '__[a-z]+_chk$' <<<"$(grep -vE '__stack_chk_(fail|guard)' <<<"$client")"; then
-		echo "the C client isn't built with FORTIFY_SOURCE" >&2
-		fail=1
+	libraries=$(static_libraries "$bin.map" "$platform")
+	# Without these the map wasn't read right, and the check would pass on nothing.
+	for lib in libaerospike.a libjansson.a libtoml.a libsecret-agent-client-c.a; do
+		if ! grep -q "/$lib$" <<<"$libraries"; then
+			echo "$lib isn't in $bin.map" >&2
+			fail=1
+		fi
+	done
+
+	# The binary's symbols can't show whose code has the checks, so look at aql's
+	# objects and at each library by itself.
+	for lib in "$objects" $libraries; do
+		if [ -d "$lib" ]; then
+			symbols=$(find "$lib" -name '*.o' -exec nm -u {} +)
+		elif ! symbols=$(nm -u "$lib"); then
+			echo "can't read the symbols of $lib" >&2
+			fail=1
+			continue
+		fi
+		if ! grep -q __stack_chk_fail <<<"$symbols"; then
+			echo "$lib has no stack protection" >&2
+			fail=1
+		fi
+		# At level 2 nothing in the Secret Agent client is a call FORTIFY_SOURCE can check.
+		if [[ "$lib" == */libsecret-agent-client-c.a ]]; then
+			continue
+		fi
+		# On arm64, glibc also exports __stack_chk_guard, which isn't a FORTIFY_SOURCE check.
+		if ! grep -qE '__[a-z]+_chk$' <<<"$(grep -vE '__stack_chk_(fail|guard)' <<<"$symbols")"; then
+			echo "$lib isn't built with FORTIFY_SOURCE" >&2
+			fail=1
+		fi
+	done
+
+	if [ "$fail" -eq 0 ]; then
+		echo "assert_hardening: aql and these libraries are hardened:" $libraries
 	fi
 	return $fail
 }
@@ -116,7 +153,9 @@ function build_packages() {
 	VERSION=${PKG_VERSION:-$(git describe --tags --always --abbrev=9)}
 	export VERSION
 	export AQL_VERSION="${VERSION}"
+	# The modules too: make doesn't rebuild them when only the build flags change.
 	make clean
+	make cleanmodules
 	make
 
 	assert_dynamic_deps
