@@ -1,4 +1,4 @@
-# Copyright 2022 Aerospike
+# Copyright 2015 Aerospike
 # SPDX-License-Identifier: Apache-2.0
 
 # Download and install lua 5.1.5
