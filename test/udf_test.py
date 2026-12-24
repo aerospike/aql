@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 """UDF commands that no other suite ran (TOOLS-4760): SHOW MODULES and REMOVE MODULE, AGGREGATE (stream UDFs), and
 EXECUTE as a background scan or query job. CI runs this suite against each supported server version."""
 

@@ -1,3 +1,6 @@
+# Copyright 2022 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 # Download and install lua 5.1.5
 sudo wget https://sourceforge.net/projects/luabinaries/files/5.1.5/Linux%20Libraries/lua-5.1.5_Linux26g4_64_lib.tar.gz/download
 sudo tar xvf download

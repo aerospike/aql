@@ -1,3 +1,6 @@
+// Copyright 2022 Aerospike
+// SPDX-License-Identifier: Apache-2.0
+
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
