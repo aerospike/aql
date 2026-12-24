@@ -12,6 +12,7 @@ function assert_dynamic_deps() {
 	else
 		allowed+=" libssl.so.3 libcrypto.so.3"
 	fi
+	allowed=$(printf '%s\n' $allowed)
 
 	local lib fail=0
 	local bin
@@ -20,7 +21,8 @@ function assert_dynamic_deps() {
 	needed=$(readelf -d "$bin" | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
 	echo "aql DT_NEEDED:" $needed
 	for lib in $needed; do
-		if ! printf '%s\n' $allowed | grep -qxF "$lib"; then
+		# Not from a pipe: grep -q exits at the match, and under pipefail a printf it cut short would fail the check.
+		if ! grep -qxF "$lib" <<<"$allowed"; then
 			echo "aql has unexpected dynamic dependency $lib; link it statically or add it to the allowlist and the package depends" >&2
 			fail=1
 		fi
@@ -82,49 +84,46 @@ function static_libraries() {
 
 # Fails unless aql is position independent, resolves and write-protects its
 # relocations at startup, and has stack protection and FORTIFY_SOURCE checks, in
-# its own code and in each static library built here.
+# its own code, in the C client's and in each static library built here.
 function assert_hardening() {
 	local platform
 	platform="$(uname -s)-$(uname -m)"
 	local bin="target/$platform/bin/aql"
 	local objects="target/$platform/obj"
-	local header segments dynamic libraries lib symbols fail=0
+	local client_objects="modules/c-client/target/$platform/obj/aerospike"
+	local header segments dynamic libraries lib symbols failures=""
 
 	header=$(readelf -hW "$bin")
 	segments=$(readelf -lW "$bin")
 	dynamic=$(readelf -dW "$bin")
 
 	if ! grep -qE 'Type: +DYN' <<<"$header"; then
-		echo "aql isn't a position-independent executable" >&2
-		fail=1
+		failures+="aql isn't a position-independent executable"$'\n'
 	fi
 	if ! grep -q GNU_RELRO <<<"$segments" || ! grep -qE 'BIND_NOW|Flags:.* NOW' <<<"$dynamic"; then
-		echo "aql isn't linked with full RELRO" >&2
-		fail=1
+		failures+="aql isn't linked with full RELRO"$'\n'
 	fi
 
 	libraries=$(static_libraries "$bin.map" "$platform")
 	# Without these the map wasn't read right, and the check would pass on nothing.
 	for lib in libaerospike.a libjansson.a libtoml.a libsecret-agent-client-c.a; do
 		if ! grep -q "/$lib$" <<<"$libraries"; then
-			echo "$lib isn't in $bin.map" >&2
-			fail=1
+			failures+="$lib isn't in $bin.map"$'\n'
 		fi
 	done
 
 	# The binary's symbols can't show whose code has the checks, so look at aql's
-	# objects and at each library by itself.
-	for lib in "$objects" $libraries; do
+	# objects and at each library by itself. libaerospike.a holds common's, mod-lua's
+	# and Lua's objects too, so look at the client's own objects as well.
+	for lib in "$objects" "$client_objects" $libraries; do
 		if [ -d "$lib" ]; then
 			symbols=$(find "$lib" -name '*.o' -exec nm -u {} +)
 		elif ! symbols=$(nm -u "$lib"); then
-			echo "can't read the symbols of $lib" >&2
-			fail=1
+			failures+="can't read the symbols of $lib"$'\n'
 			continue
 		fi
 		if ! grep -q __stack_chk_fail <<<"$symbols"; then
-			echo "$lib has no stack protection" >&2
-			fail=1
+			failures+="$lib has no stack protection"$'\n'
 		fi
 		# At level 2 nothing in the Secret Agent client is a call FORTIFY_SOURCE can check.
 		if [[ "$lib" == */libsecret-agent-client-c.a ]]; then
@@ -132,15 +131,16 @@ function assert_hardening() {
 		fi
 		# On arm64, glibc also exports __stack_chk_guard, which isn't a FORTIFY_SOURCE check.
 		if ! grep -qE '__[a-z]+_chk$' <<<"$(grep -vE '__stack_chk_(fail|guard)' <<<"$symbols")"; then
-			echo "$lib isn't built with FORTIFY_SOURCE" >&2
-			fail=1
+			failures+="$lib isn't built with FORTIFY_SOURCE"$'\n'
 		fi
 	done
 
-	if [ "$fail" -eq 0 ]; then
-		echo "assert_hardening: aql and these libraries are hardened:" $libraries
+	# Last, since set -x prints each library's symbols above.
+	if [ -n "$failures" ]; then
+		printf '%s' "$failures" >&2
+		return 1
 	fi
-	return $fail
+	echo "assert_hardening: aql, the C client and these libraries are hardened:" $libraries
 }
 
 function build_packages() {
