@@ -1,4 +1,7 @@
 %{
+// Copyright 2015 Aerospike
+// SPDX-License-Identifier: Apache-2.0
+
 /*
    File:  sql-lexer.l
 
@@ -32,8 +35,6 @@
          * All recognized tokens are returned as strings.
 
          * Tokens that are string literals include matching leading and trailing quote characters.
-
-   Copyright (c) 2012, Aerospike.  All rights reserved.
 */
 
 #include <ctype.h>

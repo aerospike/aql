@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 """The checks of the aql security review (TOOLS-4752): config files, the TOML parser, the Secret Agent CA file
 and secret values in output. No server or Secret Agent needed."""
 

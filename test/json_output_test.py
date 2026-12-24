@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 """JSON output of maps whose keys aren't all strings (TOOLS-4614), and names that need a backslash (TOOLS-4794).
 
 JSON names are strings, so aql names a key that isn't one by its text: an integer in decimal, and a blob as

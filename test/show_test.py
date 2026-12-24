@@ -1,3 +1,6 @@
+# Copyright 2023 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 import unittest
 from parameterized import parameterized
 import utils

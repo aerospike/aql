@@ -1,4 +1,6 @@
 #!/usr/bin/env bats
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
 #
 # Tests for build_package.sh's assert_hardening, which stops a Linux package
 # build when aql, or a static library it links, wasn't built with the hardening
