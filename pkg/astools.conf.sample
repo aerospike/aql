@@ -23,7 +23,7 @@
 #
 [cluster]
 # host = "localhost:cluster_a:3000"                     # host = "<host>[:<tls-name>][:<port>][,...]"
-# user = ""
+# user = "admin"                      # by default, no user logs in
 # services-alternate = false          # true connects to the addresses in
                                       # alternate-access-address of the servers
 
@@ -199,17 +199,14 @@
 # CONFIG FILE INCLUDES
 #------------------------------------------------------------------------------
 #
-# These options allow settings to be loaded from files other than the
-# default astools.conf.
+# These options load settings from files other than the default astools.conf.
 #
-# Note:
+# They are loaded after the file that names them. Where two files set the same
+# key, the one loaded last wins. The files in a directory are loaded in the
+# order of their paths, sorted byte by byte.
 #
-# The file in directory are read in undefined order. Avoid having
-# duplicate sections.
-#
-# Include file and directory are loaded after config file it is part
-# of.
+# aql stops if the file or the directory doesn't exist. asadm goes on without it.
 
 [include]
-# file = "./astools.conf"      # include file only if it exists,
-# directory = "/etc/aerospike/conf.d"             # directory 'conf.d'
+# file = "/etc/aerospike/cluster.conf"
+# directory = "/etc/aerospike/conf.d"
