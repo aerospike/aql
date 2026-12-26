@@ -103,9 +103,8 @@ class ConfigFileTest(unittest.TestCase):
 
     def test_every_sample_setting_works(self):
         """aql starts with any one line of astools.conf.sample uncommented. udfsys stopped it, and
-        tls-cert-blacklist is deprecated (TOOLS-4839). Not tried: asadm's sections, which aql doesn't read;
-        [include], whose file and directory must exist; and user = "", the default, since no one can log in
-        without a name."""
+        tls-cert-blacklist is deprecated; user = "" asked for a password and refused any (TOOLS-4839). Not
+        tried: asadm's sections, which aql doesn't read, and [include], whose file and directory must exist."""
         # What a setting needs beside it: aql asks for a user's password, and EXTERNAL needs TLS. TLS is on for
         # the protocols and the cipher suites, or nothing reads them.
         needs = {
@@ -114,8 +113,7 @@ class ConfigFileTest(unittest.TestCase):
             "tls-protocols": "tls-enable = true\n",
             "tls-cipher-suite": "tls-enable = true\n",
         }
-        settings = [s for s in self.sample_settings()
-                    if not s[0].startswith("asadm") and s[0] != "include" and s[2] != 'user = ""']
+        settings = [s for s in self.sample_settings() if not s[0].startswith("asadm") and s[0] != "include"]
         self.assertGreater(len(settings), 50)
         failed = {}
 
@@ -134,6 +132,22 @@ class ConfigFileTest(unittest.TestCase):
                 failed[content] = out
 
         self.assertEqual(failed, {}, "\n".join(content + out for content, out in failed.items()))
+
+    def test_sample_include_example(self):
+        """The [include] section names other files, not astools.conf itself, which would include itself. aql reads
+        both, and stops without either, as the sample says (TOOLS-4839)."""
+        lines = [(name, line) for section, name, line in self.sample_settings() if section == "include"]
+        self.assertEqual([name for name, _ in lines], ["file", "directory"])
+
+        for name, line in lines:
+            sample_path = line.split('"')[1]
+            self.assertNotEqual(os.path.basename(sample_path), "astools.conf")
+            there = self.config("") if name == "file" else self.include_directory({"a.conf": ""})
+
+            for path, reads in ((there, True), (self.path("missing"), False)):
+                config = self.config("[include]\n" + line.replace(sample_path, path) + "\n")
+                out = self.run_aql(["--only-config-file", config])[1]
+                self.assertEqual(CONNECT_FAILED in out, reads, out)
 
     def test_sample_ldap_example_works(self):
         """The [cluster_ldap] example works as a whole, but for its CA file, which the user has (TOOLS-4839)."""
