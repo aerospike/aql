@@ -24,6 +24,8 @@
 [cluster]
 # host = "localhost:cluster_a:3000"                     # host = "<host>[:<tls-name>][:<port>][,...]"
 # user = ""
+# services-alternate = false          # true connects to the addresses in
+                                      # alternate-access-address of the servers
 
 # password can be one of the following formats
 # Environment variable: "env:<VAR>", used exactly as set
@@ -46,6 +48,14 @@
 # The password is read only when a user is set and the auth mode is not PKI.
 # It must be at most 63 bytes.
 
+# How to log in:
+# INTERNAL: with a password that Aerospike checks
+# EXTERNAL: with a password that another system checks, such as LDAP. Needs TLS,
+#           since the password goes to the server as is
+# EXTERNAL_INSECURE: the same without TLS, for tests only
+# PKI: with the certificate in tls-certfile
+# auth = "INTERNAL"
+
 #------------------------------------------------------------------------------
 # Transport Level Encryption
 #------------------------------------------------------------------------------
@@ -54,7 +64,9 @@
 # tls-enable = false                  # true enables tls, if false all other tls
                                       # config are ignored
 # tls-protocols = "TLSv1.2"
-# tls-cipher-suite = "ALL:!COMPLEMENTOFDEFAULT:!eNULL"
+# tls-cipher-suite limits TLS 1.2 to these suites, by the names that OpenSSL has
+# for them. By default, each tool allows all that are safe.
+# tls-cipher-suite = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
 # tls-crl-check = true
 # tls-crl-check-all = true
 
@@ -87,18 +99,26 @@
 # tls-capath = "/etc/aerospike/x509_certificates/Platinum"
 #
 # tls-certfile = "/etc/aerospike/x509_certificates/multi_chain.pem"
-# tls-cert-blacklist = "/etc/aerospike/x509_certificates/blacklist.txt"
 
 [cluster_secure]
 # host = "localhost:cluster_a:3000"
 # user = "admin"
 # password = "admin"
 
+# A cluster whose users are in LDAP. Run a tool with --instance ldap to use it.
+[cluster_ldap]
+# host = "localhost:cluster_a:4333"
+# auth = "EXTERNAL"
+# user = "bob"
+# password = "env:LDAP_PASSWORD"
+# tls-enable = true
+# tls-cafile = "/etc/aerospike/x509_certificates/Platinum/cacert.pem"
+
 [cluster_tls]
 # host = "localhost:cluster_a:3000"
 # tls-enable = true
 # tls-protocols = "-all +TLSv1.2"
-# tls-cipher-suite = "ALL:!COMPLEMENTOFDEFAULT:!eNULL"
+# tls-cipher-suite = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
 # tls-crl-check = true
 # tls-crl-check-all = true
 # tls-keyfile = "/etc/aerospike/x509_certificates/MultiServer/key.pem"
@@ -106,7 +126,6 @@
 # tls-keyfile-password = "file:/etc/aerospike/x509_certificates/MultiServer/keypwd.txt"
 # tls-capath = "/etc/aerospike/x509_certificates/Platinum"
 # tls-certfile = "/etc/aerospike/x509_certificates/multi_chain.pem"
-# tls-cert-blacklist = "/etc/aerospike/x509_certificates/blacklist.txt"
 
 #------------------------------------------------------------------------------
 # Aerospike Secret Agent
@@ -137,7 +156,7 @@
 # have instance specific config
 #
 #------------------------------------------------------------------------------
-# asql specific options
+# aql specific options
 #------------------------------------------------------------------------------
 [aql]
 # threadpoolsize = 3                # Client internal threadpool size, increase
@@ -154,7 +173,6 @@
 # timeout = 1000                    # in ms for all request
 # socket-timeout = 1000             # in ms for all request
 # udfuser = "/opt/aerospike/usr"
-# udfsys  = "/opt/aerospike/sys"
 
 [aql_secure]
 # timeout = 5000
@@ -165,12 +183,11 @@
 #------------------------------------------------------------------------------
 [asadm]
 # services-alumni = true
-# services-alternate = false
-# timeout = 5
+# timeout = 5                       # in seconds
 
 [asadm_secure]
-# services-alternate = true
-# timeout = 1000
+# services-alumni = true
+# timeout = 10
 
 
 #------------------------------------------------------------------------------
