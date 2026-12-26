@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 """The checks of the aql security review (TOOLS-4752): config files, the TOML parser, the Secret Agent CA file
 and secret values in output. No server or Secret Agent needed."""
 
@@ -5,6 +8,7 @@ import base64
 import itertools
 import json
 import os
+import re
 import shutil
 import socket
 import tempfile
@@ -83,6 +87,88 @@ class ConfigFileTest(unittest.TestCase):
 
         self.assertIn(CONNECT_FAILED, out)
         self.assertNotIn("Unknown parameter", out)
+
+    def sample_settings(self) -> list[tuple[str, str, str]]:
+        """The settings astools.conf.sample offers behind a '# ', as (section, name, line)."""
+        settings, section = [], None
+
+        with open(utils.absolute_path("..", "pkg", "astools.conf.sample")) as f:
+            for line in f:
+                if line.startswith("["):
+                    section = line.strip()[1:-1]
+                elif match := re.match(r"# (([a-z-]+) *=.*)", line):
+                    settings.append((section, match[2], match[1]))
+
+        return settings
+
+    def test_every_sample_setting_works(self):
+        """aql starts with any one line of astools.conf.sample uncommented. udfsys stopped it, and
+        tls-cert-blacklist is deprecated; user = "" asked for a password and refused any (TOOLS-4839). Not
+        tried: asadm's sections, which aql doesn't read, and [include], whose file and directory must exist."""
+        # What a setting needs beside it: aql asks for a user's password, and EXTERNAL needs TLS. TLS is on for
+        # the protocols and the cipher suites, or nothing reads them.
+        needs = {
+            "user": 'password = "pw"\n',
+            "auth": "tls-enable = true\n",
+            "tls-protocols": "tls-enable = true\n",
+            "tls-cipher-suite": "tls-enable = true\n",
+        }
+        settings = [s for s in self.sample_settings() if not s[0].startswith("asadm") and s[0] != "include"]
+        self.assertGreater(len(settings), 50)
+        failed = {}
+
+        for section, name, line in settings:
+            instance = section.partition("_")[2]
+            content = "[{}]\n{}\n{}".format(section, line, needs.get(name, ""))
+
+            # An instance must have a cluster section.
+            if instance and not section.startswith("cluster"):
+                content = "[cluster_{}]\n".format(instance) + content
+
+            args = ["--only-config-file", self.config(content)] + (["--instance", instance] if instance else [])
+            out = self.run_aql(args)[1]
+
+            if CONNECT_FAILED not in out or "deprecated" in out:
+                failed[content] = out
+
+        self.assertEqual(failed, {}, "\n".join(content + out for content, out in failed.items()))
+
+    def test_sample_include_example(self):
+        """The [include] section names other files, not astools.conf itself, which would include itself. aql reads
+        both, and stops without either, as the sample says (TOOLS-4839)."""
+        lines = [(name, line) for section, name, line in self.sample_settings() if section == "include"]
+        self.assertEqual([name for name, _ in lines], ["file", "directory"])
+
+        for name, line in lines:
+            sample_path = line.split('"')[1]
+            self.assertNotEqual(os.path.basename(sample_path), "astools.conf")
+            there = self.config("") if name == "file" else self.include_directory({"a.conf": ""})
+
+            for path, reads in ((there, True), (self.path("missing"), False)):
+                config = self.config("[include]\n" + line.replace(sample_path, path) + "\n")
+                out = self.run_aql(["--only-config-file", config])[1]
+                self.assertEqual(CONNECT_FAILED in out, reads, out)
+
+    def test_sample_ldap_example_works(self):
+        """The [cluster_ldap] example works as a whole, but for its CA file, which the user has (TOOLS-4839)."""
+        lines = [line for section, name, line in self.sample_settings()
+                 if section == "cluster_ldap" and name != "tls-cafile"]
+        config = self.config("[cluster_ldap]\n" + "\n".join(lines) + "\n")
+        args = ["--only-config-file", config, "--instance", "ldap"]
+
+        with mock.patch.dict(os.environ, LDAP_PASSWORD="pw"):
+            self.assertIn(CONNECT_FAILED, self.run_aql(args)[1])
+
+        # The password comes from the variable, and the auth mode from the example: without TLS, it is refused.
+        self.assertIn("LDAP_PASSWORD", self.run_aql(args)[1])
+
+        with open(config) as f:
+            no_tls = self.config(f.read().replace("tls-enable = true", "tls-enable = false"))
+
+        with mock.patch.dict(os.environ, LDAP_PASSWORD="pw"):
+            out = self.run_aql(["--only-config-file", no_tls, "--instance", "ldap"])[1]
+
+        self.assertIn("TLS is required for external or PKI authentication", out)
 
     @parameterized.expand([("basic", '"""'), ("literal", "\'\'\'")])
     def test_multiline_password_with_line_ending_backslash(self, _, quotes):

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+#
 # Package and OpenSSL checks shared by test_execute.bats and test_execute.sh, so
 # the two cannot drift.
 

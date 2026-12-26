@@ -1,7 +1,11 @@
+# Copyright 2015 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 include project/build.makefile
 
 CLIENT_PATH = ./modules/c-client
 JANSSON_PATH = ./modules/jansson
+LUA_PATH = $(CLIENT_PATH)/modules/lua
 SECRET_CLIENT_PATH = ./modules/secret-agent-client
 TOML_PATH = ./toml
 
@@ -53,7 +57,11 @@ INCLUDES = $(DIR_INCLUDE:%=-I%)
 # needs optimization. build_package.sh checks the Linux builds for them. On macOS,
 # Apple clang already turns on _FORTIFY_SOURCE=2, stack protection and PIE, so
 # these only raise stack protection to strong.
-HARDENING_CFLAGS = -fstack-protector-strong -D_FORTIFY_SOURCE=2
+HARDENING_CFLAGS = -fstack-protector-strong
+# Ubuntu 24.04's and 26.04's gcc set _FORTIFY_SOURCE=3 by themselves. Setting 2 would lower it.
+ifeq ($(shell $(CC) -O2 -dM -E - </dev/null 2>/dev/null | grep _FORTIFY_SOURCE),)
+  HARDENING_CFLAGS += -D_FORTIFY_SOURCE=2
+endif
 ifneq ($(OS),Darwin)
   HARDENING_LDFLAGS = -pie -Wl,-z,relro,-z,now
 endif
@@ -63,6 +71,10 @@ CFLAGS += $(HARDENING_CFLAGS)
 CFLAGS += $(INCLUDES) -I$(JANSSON_PATH)/src -I$(TOML_PATH)/
 CFLAGS += -I$(SECRET_CLIENT_PATH)/src/include -I$(OPENSSL_INCLUDE)
 LDFLAGS += $(HARDENING_LDFLAGS)
+# build_package.sh reads the static libraries that aql links from the map.
+ifneq ($(OS),Darwin)
+  LDFLAGS += -Wl,-Map=$(TARGET_BIN)/aql.map
+endif
 
 LIBRARIES += -L/usr/local/lib
 
@@ -223,8 +235,25 @@ aql: $(call objects, $(OBJECTS)) $(TOML_PATH)/libtoml.a | $(TARGET_BIN) $(SECRET
 .PHONY: c-client
 c-client: $(CLIENT_PATH)/$(TARGET_LIB)/libaerospike.a
 
-$(CLIENT_PATH)/$(TARGET_LIB)/libaerospike.a:
-	$(MAKE) -C $(CLIENT_PATH) EXT_CFLAGS="$(HARDENING_CFLAGS)"
+# The flags go in CC: the client's mod-lua sets EXT_CFLAGS itself, so it would drop them.
+$(CLIENT_PATH)/$(TARGET_LIB)/libaerospike.a: | $(LUA_PATH)/liblua.a
+	$(MAKE) -C $(CLIENT_PATH) CC="$(CC) $(HARDENING_CFLAGS)"
+
+# mod-lua builds Lua with -fno-stack-protector, but only when there's no liblua.a. So build it first, with the
+# flags of mod-lua's project/modules.mk, except that one.
+ifeq ($(OS),Darwin)
+  LUA_CFLAGS = -DLUA_USE_MACOSX
+else
+  LUA_CFLAGS = -DLUA_USE_LINUX
+endif
+ifeq ($(ARCH),x86_64)
+  LUA_CFLAGS += -march=nocona
+else ifeq ($(ARCH),aarch64)
+  LUA_CFLAGS += -mcpu=neoverse-n1
+endif
+
+$(LUA_PATH)/liblua.a:
+	$(MAKE) -C $(LUA_PATH) CC="$(CC)" CFLAGS="-Wall -O2 -std=c99 -fPIC -fno-common -g $(LUA_CFLAGS) $(HARDENING_CFLAGS)" a
 
 
 .PHONY: jansson
@@ -267,14 +296,16 @@ install:
 tags etags:
 	etags `find . $(JANSSON_PATH) -name "*.[chl]"`
 
+# jansson's own clean target can't run: make deletes the configure script it needs after each build (.INTERMEDIATE).
+# Its Makefile goes too, if a hand-run configure or a killed make left it: with it there, make doesn't run configure.
+.PHONY: cleanmodules
 cleanmodules:
 	$(MAKE) -C $(CLIENT_PATH) clean
 	$(MAKE) -C $(SECRET_CLIENT_PATH) clean
 	$(MAKE) -C toml clean
-	if [ -e '$(JANSSON_PATH)/Makefile' ]; then \
-		$(MAKE) -C $(JANSSON_PATH) clean || true; \
-		$(MAKE) -C $(JANSSON_PATH) distclean || true; \
-	fi; \
+	$(MAKE) -C $(LUA_PATH) clean
+	rm -rf $(JANSSON_PATH)/src/.libs
+	rm -f $(JANSSON_PATH)/src/*.o $(JANSSON_PATH)/src/*.lo $(JANSSON_PATH)/src/*.la $(JANSSON_PATH)/src/Makefile $(JANSSON_PATH)/Makefile
 
 E2E_TEST_CMD = pytest --disable-warnings --ignore=test/fips_test.py test/
 FIPS_TEST_CMD = pytest --disable-warnings test/fips_test.py

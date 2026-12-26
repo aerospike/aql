@@ -1,4 +1,6 @@
 #! /usr/bin/env bash
+# Copyright 2022 Aerospike
+# SPDX-License-Identifier: Apache-2.0
 
 if [ $# -eq 0 ]
   then

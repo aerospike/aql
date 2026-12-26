@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 """Vector bins in table, raw and JSON output (TOOLS-4764).
 
 Database 8.2.1 added vector bins. The suite starts the server with utils.run_containers, so it runs against the

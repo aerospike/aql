@@ -1,4 +1,6 @@
 #!/usr/bin/env bats
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
 #
 # Config-file lifecycle tests. Run ONLY from the linux-install and mac-install
 # jobs (never the docker smoke job, which shims tool binaries onto the host).
