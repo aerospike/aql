@@ -20,7 +20,7 @@ function build_readline_static() {
 	local RL_VERSION="8.2"
 	local RL_SHA256="3feb7171f16a84ee82ca18a36d7b9be109a52c04f492a053331d7d1095007c35"
 	pushd /tmp
-	curl -sL "https://ftp.gnu.org/gnu/readline/readline-${RL_VERSION}.tar.gz" -o "readline-${RL_VERSION}.tar.gz"
+	curl -fsSL --retry 3 "https://ftp.gnu.org/gnu/readline/readline-${RL_VERSION}.tar.gz" -o "readline-${RL_VERSION}.tar.gz"
 	echo "${RL_SHA256}  readline-${RL_VERSION}.tar.gz" | sha256sum -c -
 	tar -xzf "readline-${RL_VERSION}.tar.gz"
 	cd "readline-${RL_VERSION}"
