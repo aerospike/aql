@@ -64,6 +64,12 @@ jobs:
       - name: Test that no check reads a pipe that closes early
         run: bats .github/bin/test/early_exit_pipes.bats
 
+      - name: Test the lookup of the package that owns a library
+        run: bats .github/bin/test/package_lib.bats
+
+      - name: Test check_upstream.sh
+        run: bats .github/bin/test/check_upstream.bats
+
       # The .deb/.rpm legs below only count that a package appeared; nothing
       # asserts the NAME. Assert it here, where the expected name is derived
       # from the same script pkg/Makefile uses, so the two cannot drift.

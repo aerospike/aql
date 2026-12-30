@@ -38,12 +38,15 @@ loaded_openssl() {
 # errexit the caller still gets to report the file with its own message. rpm
 # prints "file ... is not owned by any package" on stdout, so its output is
 # kept only when it succeeds.
+# On Debian 12 and Ubuntu 22.04, /lib is a link to /usr/lib, and dpkg has the
+# files of some packages, such as libtinfo6 and zlib1g, under /lib.
 owning_package() {
 	local file owner
 	file="$(readlink -f "$1")"
 	case "$(installed_with)" in
 		deb)
 			owner="$(dpkg-query -S "$file" 2>/dev/null)" || true
+			[ -n "$owner" ] || owner="$(dpkg-query -S "${file#/usr}" 2>/dev/null)" || true
 			[ -z "$owner" ] || cut -d: -f1 <<< "$owner"
 			;;
 		rpm)
