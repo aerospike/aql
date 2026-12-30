@@ -94,8 +94,9 @@
 # A password with surrounding whitespace must be given as "b64:".
 # The password must be at most 1024 bytes.
 
-# One of the tls-cafile or tls-capath is required. if both are specified
-# everything is loaded.
+# The CA certificates that can sign for a server. If both are specified,
+# everything is loaded. asadm takes those that the system trusts if there is
+# neither. aql and asbench need one of them.
 #
 # tls-cafile = "/etc/aerospike/x509_certificates/Platinum/cacert.pem"
 # tls-capath = "/etc/aerospike/x509_certificates/Platinum"
