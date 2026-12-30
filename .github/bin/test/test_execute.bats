@@ -53,12 +53,12 @@ setup() {
   done <<< "$output"
 }
 
-@test "the aql package declares the OpenSSL it loads" {
+@test "the aql package declares the libraries it loads" {
   [ -n "$(installed_with)" ] || skip "aql was not installed from a deb or rpm"
 
   local declared loaded
   declared="$(declared_dependencies)"
-  loaded="$(loaded_openssl)"
+  loaded="$(loaded_libraries)"
   echo "declared: $(tr '\n' ' ' <<< "$declared")"
   [ -n "$loaded" ]
 

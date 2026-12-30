@@ -186,26 +186,28 @@ jobs:
           find pkg/target -maxdepth 2 -name "*.${{ matrix.pkg }}" -type f
 
       # Only the release workflow installs the package and compares what it declares with what aql loads, so
-      # check the declared OpenSSL here, on every push.
-      - name: Check the .${{ matrix.pkg }} declares the host's OpenSSL
+      # check the declared libraries here, on every push.
+      - name: Check the .${{ matrix.pkg }} declares the host's libraries
         run: |
           set -euo pipefail
           pkg=$(find pkg/target -maxdepth 2 -name "*.${{ matrix.pkg }}" -type f | head -1)
           case "${{ matrix.pkg }}" in
             deb)
-              depends=$(dpkg-deb -f "$pkg" Depends)
-              expected='libssl3 | libssl3t64'
+              depends=$(dpkg-deb -f "$pkg" Depends | sed 's/, */\n/g')
+              expected=('libssl3 | libssl3t64' libtinfo6 zlib1g)
               ;;
             rpm)
               depends=$(rpm -qp --requires "$pkg")
-              expected='openssl-libs'
+              expected=(openssl-libs ncurses-libs zlib)
               ;;
           esac
           echo "$depends"
-          if ! grep -qF "$expected" <<<"$depends"; then
-            echo "::error::$pkg doesn't declare $expected" >&2
-            exit 1
-          fi
+          for name in "${expected[@]}"; do
+            if ! grep -qxF "$name" <<<"$depends"; then
+              echo "::error::$pkg doesn't declare $name" >&2
+              exit 1
+            fi
+          done
 
       # Levels 2 and 3 leave the same symbols, so build_package.sh's check can't tell which one a build got.
       - name: Check the FORTIFY_SOURCE level

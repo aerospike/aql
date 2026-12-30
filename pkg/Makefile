@@ -72,6 +72,8 @@ deb: prep
 		--iteration $(DEB_ITERATION) \
 		--maintainer $(MAINTAINER) \
 		--depends "libssl3 | libssl3t64" \
+		--depends "libtinfo6" \
+		--depends "zlib1g" \
 		--description $(DESCRIPTION) \
 		--license $(LICENSE) \
 		--url $(URL) \
@@ -96,6 +98,7 @@ rpm: prep
 		--maintainer $(MAINTAINER) \
 		--depends "openssl-libs" \
 		--depends "ncurses-libs" \
+		--depends "zlib" \
 		--description $(DESCRIPTION) \
 		--license $(LICENSE) \
 		--url $(URL) \
