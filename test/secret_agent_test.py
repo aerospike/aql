@@ -87,9 +87,10 @@ def closed_port() -> int:
         return s.getsockname()[1]
 
 
-def fake_agent(test, response: bytes | None, requests: list | None = None, host: str = "127.0.0.1") -> str:
+def fake_agent(test, response: bytes | None, requests: list | None = None, host: str = "127.0.0.1",
+               tls: tuple[str, str] | None = None) -> str:
     """Answers one request with response, or never answers when response is None. Each request
-    received is added to requests."""
+    received is added to requests. With tls, a certificate and its key, it speaks TLS."""
     family, _, _, _, addr = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM)[0]
     srv = socket.socket(family)
     srv.bind(addr)
@@ -99,6 +100,10 @@ def fake_agent(test, response: bytes | None, requests: list | None = None, host:
     def serve():
         try:
             conn, _ = srv.accept()
+            if tls is not None:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(*tls)
+                conn = context.wrap_socket(conn, server_side=True)
         except OSError:
             return
         with conn:

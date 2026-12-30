@@ -9,7 +9,7 @@
 # One can use all long options that the program supports.
 # Run program with --help to get a list of available options.
 #
-# The commented-out settings shown in this file represent the default values.
+# The commented-out settings are examples. Some of them differ from the defaults.
 #
 #
 # Options common to all the tools
@@ -25,7 +25,9 @@
 # host = "localhost:cluster_a:3000"                     # host = "<host>[:<tls-name>][:<port>][,...]"
 # user = "admin"                      # by default, no user logs in
 # services-alternate = false          # true connects to the addresses in
-                                      # alternate-access-address of the servers
+                                      # alternate-access-address of the servers.
+                                      # For aql and asadm: asbackup and asrestore
+                                      # stop on it, unless they are run with -S
 
 # password can be one of the following formats
 # Environment variable: "env:<VAR>", used exactly as set
@@ -53,7 +55,7 @@
 # EXTERNAL: with a password that another system checks, such as LDAP. Needs TLS,
 #           since the password goes to the server as is
 # EXTERNAL_INSECURE: the same without TLS, for tests only
-# PKI: with the certificate in tls-certfile
+# PKI: with the certificate and key in tls-certfile and tls-keyfile. Needs TLS
 # auth = "INTERNAL"
 
 #------------------------------------------------------------------------------
@@ -202,10 +204,13 @@
 # These options load settings from files other than the default astools.conf.
 #
 # They are loaded after the file that names them. Where two files set the same
-# key, the one loaded last wins. The files in a directory are loaded in the
-# order of their paths, sorted byte by byte.
+# key, the one loaded last wins. aql and asadm load the files in a directory in
+# the order of their paths, sorted byte by byte. asbackup and asrestore load them
+# in no set order, so don't set one key in two of them.
 #
-# aql stops if the file or the directory doesn't exist. asadm goes on without it.
+# If the file or the directory doesn't exist, aql stops and asadm goes on without
+# it. asbackup and asrestore go on without the file, but stop without the
+# directory.
 
 [include]
 # file = "/etc/aerospike/cluster.conf"
