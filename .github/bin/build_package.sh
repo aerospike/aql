@@ -12,6 +12,7 @@ function assert_dynamic_deps() {
 	else
 		allowed+=" libssl.so.3 libcrypto.so.3"
 	fi
+	# shellcheck disable=SC2086 # one name a line
 	allowed=$(printf '%s\n' $allowed)
 
 	local lib fail=0
@@ -19,7 +20,7 @@ function assert_dynamic_deps() {
 	bin="target/$(uname -s)-$(uname -m)/bin/aql"
 	local needed
 	needed=$(readelf -d "$bin" | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
-	echo "aql DT_NEEDED:" $needed
+	echo "aql DT_NEEDED: ${needed//$'\n'/ }"
 	for lib in $needed; do
 		# Not from a pipe: grep -q exits at the match, and under pipefail a printf it cut short would fail the check.
 		if ! grep -qxF "$lib" <<<"$allowed"; then
@@ -90,8 +91,9 @@ function assert_hardening() {
 	platform="$(uname -s)-$(uname -m)"
 	local bin="target/$platform/bin/aql"
 	local objects="target/$platform/obj"
-	local client_objects="modules/c-client/target/$platform/obj/aerospike"
-	local header segments dynamic libraries lib symbols failures=""
+	local client="modules/c-client"
+	local client_objects="$client/target/$platform/obj/aerospike"
+	local header segments dynamic libraries lib name symbols failures=""
 
 	header=$(readelf -hW "$bin")
 	segments=$(readelf -lW "$bin")
@@ -105,9 +107,12 @@ function assert_hardening() {
 	fi
 
 	libraries=$(static_libraries "$bin.map" "$platform")
-	# Without these the map wasn't read right, and the check would pass on nothing.
-	for lib in libaerospike.a libjansson.a libtoml.a libsecret-agent-client-c.a; do
-		if ! grep -q "/$lib$" <<<"$libraries"; then
+	# Without these the map wasn't read right, and the check would pass on nothing, or aql
+	# linked a copy from outside the tree, which isn't the one that was built.
+	for lib in "$client/target/$platform/lib/libaerospike.a" \
+		"modules/secret-agent-client/target/$platform/lib/libsecret-agent-client-c.a" \
+		modules/jansson/src/.libs/libjansson.a toml/libtoml.a; do
+		if ! grep -qxF "$lib" <<<"$libraries"; then
 			failures+="$lib isn't in $bin.map"$'\n'
 		fi
 	done
@@ -116,22 +121,25 @@ function assert_hardening() {
 	# objects and at each library by itself. libaerospike.a holds common's, mod-lua's
 	# and Lua's objects too, so look at the client's own objects as well.
 	for lib in "$objects" "$client_objects" $libraries; do
-		if [ -d "$lib" ]; then
-			symbols=$(find "$lib" -name '*.o' -exec nm -u {} +)
-		elif ! symbols=$(nm -u "$lib"); then
-			failures+="can't read the symbols of $lib"$'\n'
+		case "$lib" in
+		"$objects") name="aql's own code ($lib)" ;;
+		"$client_objects") name="the C client's own code ($lib)" ;;
+		*) name="$lib" ;;
+		esac
+		if ! symbols=$(if [ -d "$lib" ]; then find "$lib" -name '*.o' -exec nm -u {} +; else nm -u "$lib"; fi); then
+			failures+="can't read the symbols of $name"$'\n'
 			continue
 		fi
 		if ! grep -q __stack_chk_fail <<<"$symbols"; then
-			failures+="$lib has no stack protection"$'\n'
+			failures+="$name has no stack protection"$'\n'
 		fi
 		# At level 2 nothing in the Secret Agent client is a call FORTIFY_SOURCE can check.
 		if [[ "$lib" == */libsecret-agent-client-c.a ]]; then
 			continue
 		fi
-		# On arm64, glibc also exports __stack_chk_guard, which isn't a FORTIFY_SOURCE check.
-		if ! grep -qE '__[a-z]+_chk$' <<<"$(grep -vE '__stack_chk_(fail|guard)' <<<"$symbols")"; then
-			failures+="$lib isn't built with FORTIFY_SOURCE"$'\n'
+		# Anchored at the end, so that __stack_chk_fail and arm64's __stack_chk_guard don't count.
+		if ! grep -qE '__[a-z]+_chk$' <<<"$symbols"; then
+			failures+="$name isn't built with FORTIFY_SOURCE"$'\n'
 		fi
 	done
 
@@ -140,7 +148,7 @@ function assert_hardening() {
 		printf '%s' "$failures" >&2
 		return 1
 	fi
-	echo "assert_hardening: aql, the C client and these libraries are hardened:" $libraries
+	echo "assert_hardening: aql, the C client and these libraries are hardened: ${libraries//$'\n'/ }"
 }
 
 function build_packages() {

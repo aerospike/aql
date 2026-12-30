@@ -5,6 +5,7 @@
 and secret values in output. No server or Secret Agent needed."""
 
 import base64
+import functools
 import itertools
 import json
 import os
@@ -21,11 +22,13 @@ from unittest import mock
 from parameterized import parameterized
 
 import utils
-from password_source_test import CONNECT_FAILED, UNREACHABLE
-from secret_agent_test import agent_response, closed_port, fake_agent, write
+from password_source_test import CONNECT_FAILED, UNREACHABLE, make_key
+from secret_agent_test import agent_response, b64, closed_port, fake_agent, make_ca, make_leaf, write
 
 SECRET_PASSWORD = ["-U", "admin", "-P", "secrets:aql:pw"]
 CA_FILE_MAX = 1024 * 1024
+# What the sample's tls-keyfile-password = "b64:cGFzc3dvcmQ=" decodes to.
+SAMPLE_PASSWORD = "password"
 
 
 def not_asking(path: str, opt: str = "--password") -> str:
@@ -101,37 +104,102 @@ class ConfigFileTest(unittest.TestCase):
 
         return settings
 
+    @functools.cached_property
+    def sample_files(self) -> dict[str, str]:
+        """What stands in for the files the sample names, and an encrypted key."""
+        ca = make_ca(self.dir, "sample-ca")
+        cert, key = make_leaf(self.dir, "sample-leaf", ca, "IP:127.0.0.1", usage="serverAuth,clientAuth")
+        files = {"tls-cafile": ca, "sa-ca-file": ca, "tls-capath": self.dir, "tls-certfile": cert, "tls-keyfile": key,
+                 "encrypted-key": self.path("key.pem"), "password-file": self.path("password")}
+        make_key(files["encrypted-key"], SAMPLE_PASSWORD)
+        write(files["password-file"], SAMPLE_PASSWORD + "\n")
+        return files
+
+    def sample_setting_error(self, section: str, name: str, line: str) -> str | None:
+        """Runs aql with one line of the sample and what aql needs to use its value: a user for a password, TLS for
+        the TLS settings, an agent for a secret. Returns what aql printed if the line didn't work."""
+        files, value = self.sample_files, line.split("=", 1)[1].strip().split("  ")[0].strip('"')
+        instance = section.partition("_")[2]
+        cluster, agent, requests, target = "", "", [], UNREACHABLE
+
+        # A path in the sample is an example: another file is in its place.
+        if name in files:
+            line = line.replace(value, files[name])
+        elif value.startswith("file:"):
+            line = line.replace(value, "file:" + files["password-file"])
+
+        if name == "host":
+            line, target = re.sub(r":\d+\"", ':1"', line), UNREACHABLE[4:]
+        elif name == "user":
+            cluster = 'password = "pw"\n'
+        elif name == "password" and value:
+            cluster = 'user = "admin"\n'
+        elif name == "auth":
+            cluster = "tls-enable = true\n"
+        elif name.startswith("tls-") and name != "tls-enable":
+            cluster = "tls-enable = true\n"
+
+            if name == "tls-keyfile-password":
+                cluster += 'tls-keyfile = "{}"\n'.format(files["encrypted-key" if value else "tls-keyfile"])
+            elif name == "tls-keyfile":
+                cluster += 'tls-certfile = "{}"\n'.format(files["tls-certfile"])
+            elif name == "tls-certfile":
+                cluster += 'tls-keyfile = "{}"\n'.format(files["tls-keyfile"])
+
+        if section == "secret-agent" or value.startswith("secrets:"):
+            tls = (files["tls-certfile"], files["tls-keyfile"]) if name == "sa-ca-file" else None
+            port = fake_agent(self, agent_response(SAMPLE_PASSWORD), requests, tls=tls)
+
+            if name == "sa-port":
+                line = line.replace(value, port)
+            else:
+                agent = "sa-port = {}\n".format(port)
+
+        if section == "secret-agent":
+            content = '[cluster]\nuser = "admin"\npassword = "secrets:aql:pw"\n[secret-agent]\n{}\n{}'.format(line, agent)
+        else:
+            content = "[{}]\n{}\n{}".format(section, line, cluster) + (agent and "[secret-agent]\n" + agent)
+
+        args = ["--only-config-file", self.config(content)] + (["--instance", instance] if instance else [])
+        env = dict(os.environ, HOME=self.home, ASPWD=SAMPLE_PASSWORD, ASPWD_B64=b64(SAMPLE_PASSWORD),
+                   LDAP_PASSWORD=SAMPLE_PASSWORD, PEMPWD=SAMPLE_PASSWORD, PEMPWD_B64=b64(SAMPLE_PASSWORD))
+        out = utils.output(utils.run_aql(args + target, timeout=30, env=env))
+        asked = section == "secret-agent" or value.startswith("secrets:")
+        works = CONNECT_FAILED in out and "deprecated" not in out and "ignored because" not in out
+        connected = "host(s): localhost 1 " in out or name != "host"
+        return None if works and connected and len(requests) == asked else content + out
+
     def test_every_sample_setting_works(self):
-        """aql starts with any one line of astools.conf.sample uncommented. udfsys stopped it, and
-        tls-cert-blacklist is deprecated; user = "" asked for a password and refused any (TOOLS-4839). Not
-        tried: asadm's sections, which aql doesn't read, and [include], whose file and directory must exist."""
-        # What a setting needs beside it: aql asks for a user's password, and EXTERNAL needs TLS. TLS is on for
-        # the protocols and the cipher suites, or nothing reads them.
-        needs = {
-            "user": 'password = "pw"\n',
-            "auth": "tls-enable = true\n",
-            "tls-protocols": "tls-enable = true\n",
-            "tls-cipher-suite": "tls-enable = true\n",
-        }
+        """aql starts with any one line of astools.conf.sample uncommented, and uses its value (TOOLS-4839). The
+        paths in the sample aren't tried, only that aql reads a file named there. Not tried: asadm's sections, which
+        aql doesn't read, and [include], which has a test of its own."""
         settings = [s for s in self.sample_settings() if not s[0].startswith("asadm") and s[0] != "include"]
         self.assertGreater(len(settings), 50)
-        failed = {}
+        errors = [error for s in settings if (error := self.sample_setting_error(*s))]
 
-        for section, name, line in settings:
-            instance = section.partition("_")[2]
-            content = "[{}]\n{}\n{}".format(section, line, needs.get(name, ""))
+        self.assertEqual(errors, [], "\n".join(errors))
 
-            # An instance must have a cluster section.
-            if instance and not section.startswith("cluster"):
-                content = "[cluster_{}]\n".format(instance) + content
+    @parameterized.expand(
+        [
+            ("cluster", 'password = "env:ASPWD"', "env:ASPWD_UNSET"),
+            ("cluster", 'password = "env-b64:ASPWD_B64"', "env-b64:ASPWD_B64_UNSET"),
+            ("cluster", 'password = "b64:c2VjcmV0"', "b64:@@@"),
+            ("cluster", 'tls-keyfile-password = "env:PEMPWD"', "env:PEMPWD_UNSET"),
+            ("cluster", 'tls-keyfile-password = "b64:cGFzc3dvcmQ="', "b64:d3Jvbmc="),
+            ("cluster", 'host = "localhost:cluster_a:3000"', "127.0.0.1:cluster_a:3000"),
+            ("cluster", 'tls-cipher-suite = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"', "NOPE"),
+            ("cluster_ldap", 'password = "env:LDAP_PASSWORD"', "env:LDAP_PASSWORD_UNSET"),
+            ("secret-agent", 'sa-address = "127.0.0.1"', "127.0.0.2"),
+        ]
+    )
+    def test_wrong_sample_setting_is_caught(self, section, line, wrong):
+        """The test above fails when a value in the sample is wrong, so aql does read it."""
+        settings = [s for s in self.sample_settings() if s[0] == section and s[2].startswith(line)]
+        self.assertEqual(len(settings), 1)
+        name, line = settings[0][1:]
 
-            args = ["--only-config-file", self.config(content)] + (["--instance", instance] if instance else [])
-            out = self.run_aql(args)[1]
-
-            if CONNECT_FAILED not in out or "deprecated" in out:
-                failed[content] = out
-
-        self.assertEqual(failed, {}, "\n".join(content + out for content, out in failed.items()))
+        self.assertIsNone(self.sample_setting_error(section, name, line))
+        self.assertIsNotNone(self.sample_setting_error(section, name, line.replace(line.split('"')[1], wrong)))
 
     def test_sample_include_example(self):
         """The [include] section names other files, not astools.conf itself, which would include itself. aql reads
@@ -159,9 +227,12 @@ class ConfigFileTest(unittest.TestCase):
         with mock.patch.dict(os.environ, LDAP_PASSWORD="pw"):
             self.assertIn(CONNECT_FAILED, self.run_aql(args)[1])
 
-        # The password comes from the variable, and the auth mode from the example: without TLS, it is refused.
-        self.assertIn("LDAP_PASSWORD", self.run_aql(args)[1])
+        # The password comes from the variable: aql names it when it isn't set.
+        with mock.patch.dict(os.environ):
+            os.environ.pop("LDAP_PASSWORD", None)
+            self.assertIn("environment variable LDAP_PASSWORD is not set or empty", self.run_aql(args)[1])
 
+        # The auth mode comes from the example: without TLS, EXTERNAL is refused.
         with open(config) as f:
             no_tls = self.config(f.read().replace("tls-enable = true", "tls-enable = false"))
 

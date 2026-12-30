@@ -703,7 +703,7 @@ jobs:
           # Assert the FULL configured identity, Team ID included, at the leaf
           # ("1. ") position. Org names are not unique across Apple teams; the
           # Team ID is. -F so "(", ")" and "." are literal, not regex.
-          printf '%s\n' "${sig}" | grep -qF "1. ${INSTALLER_IDENTITY}" || {
+          grep -qF "1. ${INSTALLER_IDENTITY}" <<<"${sig}" || {
             echo "ERROR: ${pkg} leaf signer is not ${INSTALLER_IDENTITY}" >&2
             printf '%s\n' "${sig}" >&2
             exit 1; }
@@ -737,7 +737,7 @@ jobs:
           done
           if [[ "${staple_ok}" -ne 1 ]]; then
             printf '%s\n' "${staple_out}" >&2
-            if printf '%s\n' "${staple_out}" | grep -qE 'NSURLError|timed out|CloudKit|kCFErrorDomainCFNetwork'; then
+            if grep -qE 'NSURLError|timed out|CloudKit|kCFErrorDomainCFNetwork' <<<"${staple_out}"; then
               echo "WARNING: stapler validate could not reach Apple after 5 attempts (network). Signature, identity and Gatekeeper assessment passed, and the signing job already validated the staple -- not failing the release on this." >&2
             else
               echo "ERROR: ${pkg} has no stapled notarization ticket -- check the notarize-mac-artifacts job" >&2
@@ -791,7 +791,7 @@ jobs:
             exit 1; }
           if [[ -n "${bad}" ]]; then
             echo "ERROR: $(printf '%s\n' "${bad}" | wc -l | tr -d ' ') installed path(s) not root-owned or group/world-writable" >&2
-            printf '%s\n' "${bad}" | head -20 | while IFS= read -r p; do ls -ldn "${p}" >&2; done
+            head -20 <<<"${bad}" | while IFS= read -r p; do ls -ldn "${p}" >&2; done
             exit 1
           fi
           echo "==> installed files are root-owned and not group/world-writable"
@@ -844,7 +844,7 @@ jobs:
             done <<< "${execs}")
           if [[ -n "${unsigned}" ]]; then
             echo "ERROR: unsigned Mach-O binary(ies) in the installed tree -- check the notarize-mac-artifacts job" >&2
-            printf '%s\n' "${unsigned}" | head -20 >&2
+            head -20 <<<"${unsigned}" >&2
             exit 1
           fi
           echo "==> every embedded Mach-O is signed"

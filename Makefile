@@ -5,7 +5,7 @@ include project/build.makefile
 
 CLIENT_PATH = ./modules/c-client
 JANSSON_PATH = ./modules/jansson
-LUA_PATH = $(CLIENT_PATH)/modules/lua
+LUA_DIR = $(CLIENT_PATH)/modules/lua
 SECRET_CLIENT_PATH = ./modules/secret-agent-client
 TOML_PATH = ./toml
 
@@ -71,15 +71,10 @@ CFLAGS += $(HARDENING_CFLAGS)
 CFLAGS += $(INCLUDES) -I$(JANSSON_PATH)/src -I$(TOML_PATH)/
 CFLAGS += -I$(SECRET_CLIENT_PATH)/src/include -I$(OPENSSL_INCLUDE)
 LDFLAGS += $(HARDENING_LDFLAGS)
-# build_package.sh reads the static libraries that aql links from the map.
+# build_package.sh reads the static libraries that aql links from the map. The option isn't in LDFLAGS: when the
+# environment has LDFLAGS, make exports ours to jansson's configure, which runs where the map's path doesn't exist.
 ifneq ($(OS),Darwin)
-  LDFLAGS += -Wl,-Map=$(TARGET_BIN)/aql.map
-endif
-
-LIBRARIES += -L/usr/local/lib
-
-ifdef M1_HOME_BREW
-  LIBRARIES += -L/opt/homebrew/lib
+  aql_flags = -Wl,-Map=$(TARGET_BIN)/aql.map
 endif
 
 ifeq ($(OS),Darwin)
@@ -92,6 +87,13 @@ else
   LIBRARIES += -L$(SECRET_CLIENT_PATH)/$(TARGET_LIB) -Wl,-l,:libsecret-agent-client-c.a
   LIBRARIES += -L$(JANSSON_PATH)/src/.libs -Wl,-l,:libjansson.a
   LIBRARIES += -L$(TOML_PATH) -Wl,-l,:libtoml.a
+endif
+
+# After the directories above, so that aql doesn't link an installed copy of a library built here.
+LIBRARIES += -L/usr/local/lib
+
+ifdef M1_HOME_BREW
+  LIBRARIES += -L/opt/homebrew/lib
 endif
 
 ifeq ($(OPENSSL_STATIC_PATH),)
@@ -236,11 +238,12 @@ aql: $(call objects, $(OBJECTS)) $(TOML_PATH)/libtoml.a | $(TARGET_BIN) $(SECRET
 c-client: $(CLIENT_PATH)/$(TARGET_LIB)/libaerospike.a
 
 # The flags go in CC: the client's mod-lua sets EXT_CFLAGS itself, so it would drop them.
-$(CLIENT_PATH)/$(TARGET_LIB)/libaerospike.a: | $(LUA_PATH)/liblua.a
+$(CLIENT_PATH)/$(TARGET_LIB)/libaerospike.a: | $(LUA_DIR)/liblua.a
 	$(MAKE) -C $(CLIENT_PATH) CC="$(CC) $(HARDENING_CFLAGS)"
 
 # mod-lua builds Lua with -fno-stack-protector, but only when there's no liblua.a. So build it first, with the
-# flags of mod-lua's project/modules.mk, except that one.
+# flags of mod-lua's project/modules.mk, except that one. make -B undoes this. Once modules/c-client has
+# CLIENT-6326, drop this rule, and pass the hardening flags to the client in EXT_CFLAGS instead of CC.
 ifeq ($(OS),Darwin)
   LUA_CFLAGS = -DLUA_USE_MACOSX
 else
@@ -252,8 +255,8 @@ else ifeq ($(ARCH),aarch64)
   LUA_CFLAGS += -mcpu=neoverse-n1
 endif
 
-$(LUA_PATH)/liblua.a:
-	$(MAKE) -C $(LUA_PATH) CC="$(CC)" CFLAGS="-Wall -O2 -std=c99 -fPIC -fno-common -g $(LUA_CFLAGS) $(HARDENING_CFLAGS)" a
+$(LUA_DIR)/liblua.a:
+	$(MAKE) -C $(LUA_DIR) CC="$(CC)" CFLAGS="-Wall -O2 -std=c99 -fPIC -fno-common -g $(LUA_CFLAGS) $(HARDENING_CFLAGS)" a
 
 
 .PHONY: jansson
@@ -284,7 +287,7 @@ toml: $(TOML_PATH)/libtoml.a
 
 # Rebuilt, and aql relinked, when the parser changes.
 $(TOML_PATH)/libtoml.a: $(TOML_PATH)/toml.c $(TOML_PATH)/toml.h
-	$(MAKE) -C toml EXT_CFLAGS="-fPIC $(HARDENING_CFLAGS)"
+	$(MAKE) -C toml CC="$(CC)" EXT_CFLAGS="-fPIC $(HARDENING_CFLAGS)"
 
 
 install:
@@ -296,14 +299,15 @@ install:
 tags etags:
 	etags `find . $(JANSSON_PATH) -name "*.[chl]"`
 
-# jansson's own clean target can't run: make deletes the configure script it needs after each build (.INTERMEDIATE).
-# Its Makefile goes too, if a hand-run configure or a killed make left it: with it there, make doesn't run configure.
+# jansson's clean target is in its generated Makefile, which make deletes after each build (.INTERMEDIATE). A hand-run
+# configure or a make that was killed can leave that Makefile, so delete it too: with it there, make doesn't run
+# configure, and jansson keeps its old flags.
 .PHONY: cleanmodules
 cleanmodules:
 	$(MAKE) -C $(CLIENT_PATH) clean
 	$(MAKE) -C $(SECRET_CLIENT_PATH) clean
 	$(MAKE) -C toml clean
-	$(MAKE) -C $(LUA_PATH) clean
+	$(MAKE) -C $(LUA_DIR) clean
 	rm -rf $(JANSSON_PATH)/src/.libs
 	rm -f $(JANSSON_PATH)/src/*.o $(JANSSON_PATH)/src/*.lo $(JANSSON_PATH)/src/*.la $(JANSSON_PATH)/src/Makefile $(JANSSON_PATH)/Makefile
 
