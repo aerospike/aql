@@ -16,7 +16,7 @@ setup() {
   STUBS="$BATS_TEST_TMPDIR/stubs"
   export SYMBOLS="$BATS_TEST_TMPDIR/symbols"
   mkdir -p "$TREE" "$STUBS" "$SYMBOLS"
-  cd "$TREE"
+  cd "$TREE" || return
   platform Linux-x86_64
 
   cat >"$STUBS/uname" <<'STUB'
@@ -114,7 +114,7 @@ assert_hardening() {
   printf '                 U %s\n' __stack_chk_fail __stack_chk_guard >"$SYMBOLS/aql"
   assert_hardening
   [ "$status" -ne 0 ]
-  [[ "$output" == *"target/Linux-aarch64/obj isn't built with FORTIFY_SOURCE"* ]]
+  [[ "$output" == *"aql's own code (target/Linux-aarch64/obj) isn't built with FORTIFY_SOURCE"* ]]
   [[ "$output" != *"has no stack protection"* ]]
 }
 
@@ -137,8 +137,8 @@ assert_hardening() {
   unhardened >"$SYMBOLS/client"
   assert_hardening
   [ "$status" -ne 0 ]
-  [[ "$output" == *"$dir has no stack protection"* ]]
-  [[ "$output" == *"$dir isn't built with FORTIFY_SOURCE"* ]]
+  [[ "$output" == *"the C client's own code ($dir) has no stack protection"* ]]
+  [[ "$output" == *"the C client's own code ($dir) isn't built with FORTIFY_SOURCE"* ]]
 
   # with no objects there's nothing to show it's hardened
   rm "$dir"/*
@@ -150,7 +150,7 @@ assert_hardening() {
   unhardened >"$SYMBOLS/aql"
   run bash -c 'source "$1"; assert_hardening' _ "$BUILD_PACKAGE"
   [ "$status" -ne 0 ]
-  [[ "$(tail -n 5 <<<"$output")" == *"target/Linux-x86_64/obj has no stack protection"* ]]
+  [[ "$(tail -n 5 <<<"$output")" == *"aql's own code (target/Linux-x86_64/obj) has no stack protection"* ]]
 }
 
 @test "the Secret Agent client needs stack protection, but no FORTIFY_SOURCE check" {
@@ -179,6 +179,33 @@ assert_hardening() {
   assert_hardening
   [ "$status" -ne 0 ]
   [[ "$output" == *"can't read the symbols of modules/c-client/modules/lua/liblua.a"* ]]
+}
+
+@test "objects that can't be read fail, and don't hide the other failures" {
+  local name what
+  unhardened >"$SYMBOLS/libtoml.a"
+  for name in aql client; do
+    touch "$SYMBOLS/$name.missing"
+    ELF_TYPE="EXEC (Executable file)" assert_hardening
+    rm "$SYMBOLS/$name.missing"
+    [ "$status" -ne 0 ]
+    case "$name" in aql) what="aql's own code" ;; client) what="the C client's own code" ;; esac
+    [[ "$output" == *"can't read the symbols of $what"* ]]
+    [[ "$output" == *"aql isn't a position-independent executable"* ]]
+    [[ "$output" == *"toml/libtoml.a has no stack protection"* ]]
+  done
+}
+
+@test "a copy of a library from outside the tree fails" {
+  local map="target/$PLATFORM/bin/aql.map" lib
+  cp "$map" "$BATS_TEST_TMPDIR/aql.map"
+  for lib in libaerospike.a libsecret-agent-client-c.a libjansson.a libtoml.a; do
+    sed -E "s#^\./[^ (]*/$lib\(#/usr/local/lib/$lib(#" "$BATS_TEST_TMPDIR/aql.map" >"$map"
+    grep -q "^/usr/local/lib/$lib(" "$map"
+    assert_hardening
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"/$lib isn't in $map"* ]]
+  done
 }
 
 @test "an empty or missing map fails" {
@@ -214,8 +241,8 @@ assert_hardening() {
   [[ "$output" != *"unexpected dynamic dependency libc.so.6"* ]]
 }
 
-# grep -q exits at a match. When it read the list from a pipe, the rest of the list could then fail to be
-# written, and pipefail made that a failed check, once in a while. A slow printf makes it every time.
+# Guards against reading the list from a pipe: grep -q exits at a match, a printf that is still writing the
+# rest then fails, and pipefail makes that a failed check, now and then. A slow printf makes it every time.
 @test "an allowed library passes, however slowly the list is written" {
   export ENV_DISTRO=el10 ELF_NEEDED="libc.so.6 libpthread.so.0 libcrypto.so.3"
   run bash -c '

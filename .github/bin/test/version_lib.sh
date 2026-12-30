@@ -46,7 +46,7 @@ expected_version() {
 expected_version_lines() {
 	local expected="$1" core
 	core="${expected%%-*}"
-	if ! printf '%s' "$core" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+	if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"$core"; then
 		echo "cannot parse a MAJOR.MINOR.PATCH core out of '$expected'" >&2
 		return 1
 	fi
@@ -61,7 +61,7 @@ assert_version_output() {
 	lines="$(expected_version_lines "$expected")" || return 1
 
 	while IFS= read -r line; do
-		if ! printf '%s\n' "$output" | grep -qxF "$line"; then
+		if ! grep -qxF "$line" <<<"$output"; then
 			echo "expected '$line' (from $expected) in --version output:" >&2
 			printf '%s\n' "$output" >&2
 			return 1
@@ -70,7 +70,7 @@ assert_version_output() {
 
 	# A stale binary stamped from `git describe` reports a Build line where the
 	# release version has none, which the checks above cannot see.
-	if [ "$expected" = "${expected%%-*}" ] && printf '%s\n' "$output" | grep -q '^Build '; then
+	if [ "$expected" = "${expected%%-*}" ] && grep -q '^Build ' <<<"$output"; then
 		echo "unexpected Build line for version '$expected':" >&2
 		printf '%s\n' "$output" >&2
 		return 1
