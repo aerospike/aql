@@ -77,7 +77,7 @@ sudo make install
 
 ### macOS
 ```
-brew install automake libtool libyaml
+brew install automake libtool libyaml openssl
 ```
 
 ## Building AQL
