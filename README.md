@@ -65,9 +65,9 @@ On RHEL, flex is in the AppStream repository.
 
 `libyaml-devel` has no static library, so build libyaml from source:
 ```
-curl -fLO https://github.com/yaml/libyaml/releases/download/0.2.5/yaml-0.2.5.tar.gz
-tar -xzf yaml-0.2.5.tar.gz
-cd yaml-0.2.5
+curl -fLO https://github.com/yaml/libyaml/releases/download/0.2.7/yaml-0.2.7.tar.gz
+tar -xzf yaml-0.2.7.tar.gz
+cd yaml-0.2.7
 ./configure --prefix=/usr --disable-shared CFLAGS="-O2 -fPIC"
 make
 sudo make install

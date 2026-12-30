@@ -32,8 +32,8 @@ function build_readline_static() {
 }
 
 function build_libyaml_static() {
-	local LIBYAML_VERSION="0.2.5"
-	local LIBYAML_SHA256="c642ae9b75fee120b2d96c712538bd2cf283228d2337df2cf2988e3c02678ef4"
+	local LIBYAML_VERSION="0.2.7"
+	local LIBYAML_SHA256="0c39256b8be0fc689f5c7bfdea1bc9f3fb1fd648468fd3cc6fd375e09ffb6f13"
 	pushd /tmp
 	curl -fsSL --retry 3 "https://github.com/yaml/libyaml/releases/download/${LIBYAML_VERSION}/yaml-${LIBYAML_VERSION}.tar.gz" -o yaml.tar.gz
 	echo "${LIBYAML_SHA256}  yaml.tar.gz" | sha256sum -c -
