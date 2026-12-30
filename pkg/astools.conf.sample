@@ -65,6 +65,9 @@
 #
 # tls-enable = false                  # true enables tls, if false all other tls
                                       # config are ignored
+# tls-protocols limits the versions of TLS. By default, aql, asadm and asbench
+# allow 1.2 and 1.3. With this example, they can't connect to a server that allows
+# only 1.3. asbackup and asrestore stop on a value that names TLSv1.3.
 # tls-protocols = "TLSv1.2"
 # tls-cipher-suite limits TLS 1.2 to these suites, by the names that OpenSSL has
 # for them. By default, each tool allows all that are safe.
@@ -95,8 +98,8 @@
 # The password must be at most 1024 bytes.
 
 # The CA certificates that can sign for a server. If both are specified,
-# everything is loaded. asadm takes those that the system trusts if there is
-# neither. aql and asbench need one of them.
+# everything is loaded. aql, asbench and asadm 5 need one of them. asadm 6 takes
+# those that the system trusts if there is neither.
 #
 # tls-cafile = "/etc/aerospike/x509_certificates/Platinum/cacert.pem"
 # tls-capath = "/etc/aerospike/x509_certificates/Platinum"
