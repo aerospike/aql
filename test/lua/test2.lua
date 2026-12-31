@@ -1,3 +1,5 @@
+-- Copyright 2015 Aerospike
+-- SPDX-License-Identifier: Apache-2.0
 
 local function bin(name)
     local function x(rec)

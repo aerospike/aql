@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 """aql over TLS 1.3 and TLS 1.2 (TOOLS-4722).
 
 Aerospike Database Community Edition has no TLS, so each node is Enterprise Edition 8.2.1, a single node with the

@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 """Commands, values, settings and output modes that no other suite ran (TOOLS-4760): EXPLAIN, SHOW BINS, typed values,
 geospatial and collection index queries, GET, SET and RESET, command files, the output modes, the interactive prompt
 and the config file options that need a server to show. CI runs this suite against each supported server version."""

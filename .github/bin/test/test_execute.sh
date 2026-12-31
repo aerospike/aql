@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+#
 # Same post-install checks as test_execute.bats, for hosts without bats.
 set -euo pipefail
 
@@ -21,7 +24,7 @@ if [ -z "$(installed_with)" ]; then
 fi
 
 declared="$(declared_dependencies)"
-loaded="$(loaded_openssl)"
+loaded="$(loaded_libraries)"
 for lib in libssl libcrypto; do
 	if ! grep -q "^$lib\.so" <<< "$loaded"; then
 		echo "error: aql does not load $lib from the host" >&2

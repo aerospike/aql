@@ -1,19 +1,5 @@
-/*
- * Copyright 2015-2022 Aerospike, Inc.
- *
- * Portions may be licensed to Aerospike, Inc. under one or more contributor
- * license agreements.
- *
- * Licensed under the Apache License, Version 2.0 (the "License"); you may not
- * use this file except in compliance with the License. You may obtain a copy of
- * the License at http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
- * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
- * License for the specific language governing permissions and limitations under
- * the License.
- */
+// Copyright 2015 Aerospike
+// SPDX-License-Identifier: Apache-2.0
 
 //==========================================================
 // Includes.
@@ -35,6 +21,7 @@
 
 #include <aerospike/as_log_macros.h>
 #include <aerospike/as_scan.h>
+#include <aerospike/version.h>
 #include <citrusleaf/cf_b64.h>
 
 #include <sa_client.h>
@@ -58,6 +45,8 @@
 #define TLS_KEYFILE_PASSWORD_MAX_LEN 1024
 // A larger file isn't a CA file, and could be /dev/zero.
 #define SA_CA_FILE_MAX (1024 * 1024)
+// The longest user agent the server takes: 84 characters in base64, of the 87 that fit its buffer.
+#define USER_AGENT_MAX_LEN 63
 #define PASSWORD_WHITESPACE " \t\n\v\f\r"
 
 typedef struct sa_log_format_s {
@@ -89,6 +78,9 @@ asql_config* g_config = NULL;
 aerospike* g_aerospike = &s_aerospike;
 renderer* g_renderer = &table_renderer;
 
+// The client name in the C client's user agent. Defined in the C client, but not declared in any header file.
+extern char* aerospike_client_language;
+
 
 //=========================================================
 // Forward Declarations.
@@ -114,6 +106,7 @@ static char* password_prompt(const char* opt, const char* prompt, size_t max_len
 static void password_trim(char* pw);
 static bool read_password(const asql_sa_config* sa, const char* opt, char** ptr, size_t max_len, bool first_line);
 static void add_tls_host(asql_config* c, as_config* config);
+static void set_user_agent(as_config* config);
 static bool validate_lua_userpath(void* in);
 
 //=========================================================
@@ -432,6 +425,8 @@ asql_init(asql_config* c)
 	memcpy(&config.tls, &c->base.tls, sizeof(as_config_tls));
 	memset(&c->base.tls, 0, sizeof(as_config_tls));
 
+	set_user_agent(&config);
+
 	// Before aerospike_init(), whose log lines, such as about a client config file named by
 	// AEROSPIKE_CLIENT_CONFIG_URL, would be dropped otherwise.
 	verbose_set_log_level(c->base.verbose);
@@ -481,6 +476,29 @@ asql_init(asql_config* c)
 	}
 
 	return true;
+}
+
+// Makes the user agent that the C client sends to each node "1,aql-<version>,<user>", in place of
+// "1,c-<client version>,<user>". The user is "unknown" when aql logs in with none, as with PKI, where the server
+// takes the user from the certificate.
+static void
+set_user_agent(as_config* config)
+{
+	static char version[] = AQL_VERSION;
+
+	// As in print_version(), what follows the first "-" is the build.
+	version[strcspn(version, "-")] = '\0';
+
+	aerospike_client_language = "aql";
+	aerospike_client_version = version;
+
+	// The server refuses a longer user agent, and the client would send it again on every tend.
+	int prefix_len = snprintf(NULL, 0, "1,aql-%s,", version);
+	int user_max = prefix_len < USER_AGENT_MAX_LEN ? USER_AGENT_MAX_LEN - prefix_len : 0;
+	char app_id[USER_AGENT_MAX_LEN + 1];
+
+	snprintf(app_id, sizeof(app_id), "%.*s", user_max, config->user[0] ? config->user : "unknown");
+	as_config_set_app_id(config, app_id);
 }
 
 // Wipes what asql_init() read of a password before it fails, and frees the client config, which aerospike_init()

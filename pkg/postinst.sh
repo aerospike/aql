@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+#
 # Create /etc/aerospike/astools.conf from the packaged sample when no config
 # exists yet. The live file is deliberately NOT owned by this package so the
 # standalone tools and the aerospike-tools bundle can coexist without

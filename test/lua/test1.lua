@@ -1,3 +1,6 @@
+-- Copyright 2015 Aerospike
+-- SPDX-License-Identifier: Apache-2.0
+
 function foo()
    return 5
 end

@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 import os
 import shutil
 import tempfile
@@ -222,7 +225,7 @@ class FipsTest(unittest.TestCase):
         server.reload()
         server_ip = server.attrs["NetworkSettings"]["Networks"][network.name]["IPAddress"]
 
-        rpm = build_rpm(docker, cls.dir, labels)
+        rpm = cls.rpm = build_rpm(docker, cls.dir, labels)
 
         cls.client = docker.containers.run(
             UBI_IMAGE,
@@ -271,6 +274,12 @@ class FipsTest(unittest.TestCase):
         """Guards the other tests: the container's OpenSSL serves SHA-256 and refuses MD5."""
         self.assertEqual(self.run_in_client("openssl sha256 /dev/null")[0], 0)
         self.assertNotEqual(self.run_in_client("openssl md5 /dev/null")[0], 0)
+
+    def test_the_package_installs_in_fips_mode(self):
+        """setUpClass installs it without FIPS mode, where rpm can check MD5 file digests."""
+        rc, out = self.run_in_client("rpm -U --replacepkgs /work/{} 2>&1".format(self.rpm))
+
+        self.assertEqual(rc, 0, out)
 
     def test_installing_aql_leaves_openssl_at_the_floor(self):
         """The package accepts any OpenSSL 3, so it runs on the oldest one RHEL 9.6 ships."""

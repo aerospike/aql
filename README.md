@@ -65,9 +65,9 @@ On RHEL, flex is in the AppStream repository.
 
 `libyaml-devel` has no static library, so build libyaml from source:
 ```
-curl -fLO https://github.com/yaml/libyaml/releases/download/0.2.5/yaml-0.2.5.tar.gz
-tar -xzf yaml-0.2.5.tar.gz
-cd yaml-0.2.5
+curl -fLO https://github.com/yaml/libyaml/releases/download/0.2.7/yaml-0.2.7.tar.gz
+tar -xzf yaml-0.2.7.tar.gz
+cd yaml-0.2.7
 ./configure --prefix=/usr --disable-shared CFLAGS="-O2 -fPIC"
 make
 sudo make install
@@ -77,14 +77,15 @@ sudo make install
 
 ### macOS
 ```
-brew install automake libtool libyaml
+brew install automake libtool libyaml openssl
 ```
 
 ## Building AQL
 ```
-make clean
+make cleanall
 make
 ```
+`make cleanall` also removes the libraries built from `modules/` and `toml/`. make doesn't rebuild most of them when a submodule or a build flag changes, so use it after updating the source. When only aql's own code has changed, `make clean` is enough.
 
 The aql binary will be in
 

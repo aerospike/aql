@@ -30,7 +30,7 @@ defaults:
 
 jobs:
   naming-scripts:
-    name: Naming scripts (pkg_release)
+    name: Packaging scripts (bats)
     runs-on: ubuntu-24.04
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -58,6 +58,18 @@ jobs:
       - name: Test pkg_release.sh
         run: bats .github/bin/test/pkg_release.bats
 
+      - name: Test build_package.sh's checks
+        run: bats .github/bin/test/assert_hardening.bats
+
+      - name: Test that no check reads a pipe that closes early
+        run: bats .github/bin/test/early_exit_pipes.bats
+
+      - name: Test the lookup of the package that owns a library
+        run: bats .github/bin/test/package_lib.bats
+
+      - name: Test check_upstream.sh
+        run: bats .github/bin/test/check_upstream.bats
+
       # The .deb/.rpm legs below only count that a package appeared; nothing
       # asserts the NAME. Assert it here, where the expected name is derived
       # from the same script pkg/Makefile uses, so the two cannot drift.
@@ -79,10 +91,10 @@ jobs:
             "_${pkg_version}-${iteration}ubuntu24.04_" \
             "-${pkg_version}-${iteration}.ubuntu24.04." \
             "-${release}-ubuntu24.04-"; do
-            printf '%s\n' "${names}" | grep -qF -- "${want}" \
+            grep -qF -- "${want}" <<<"${names}" \
               || { echo "::error::expected '${want}' in the emitted package names" >&2; exit 1; }
           done
-          if printf '%s\n' "${names}" | grep -qiE 'rc[0-9]'; then
+          if grep -qiE 'rc[0-9]' <<<"${names}"; then
             echo "::error::an rc identifier leaked into a package name" >&2
             exit 1
           fi
@@ -95,11 +107,11 @@ jobs:
           arm=$(make -C pkg -n deb rpm VERSION=9.2.10-rc3 BUILD_DISTRO=ubuntu24.04 ARCH=aarch64 \
                 | tr ' ' '\n' | grep -E '\.(deb|rpm)$')
           for want in "_amd64.deb" ".x86_64.rpm"; do
-            printf '%s\n' "${amd}" | grep -qF -- "${want}" \
+            grep -qF -- "${want}" <<<"${amd}" \
               || { echo "::error::ARCH=x86_64 did not emit '${want}': ${amd}" >&2; exit 1; }
           done
           for want in "_arm64.deb" ".aarch64.rpm"; do
-            printf '%s\n' "${arm}" | grep -qF -- "${want}" \
+            grep -qF -- "${want}" <<<"${arm}" \
               || { echo "::error::ARCH=aarch64 did not emit '${want}': ${arm}" >&2; exit 1; }
           done
           echo "OK: deb names carry the dpkg architecture, rpm names the uname one"
@@ -183,24 +195,83 @@ jobs:
           find pkg/target -maxdepth 2 -name "*.${{ matrix.pkg }}" -type f
 
       # Only the release workflow installs the package and compares what it declares with what aql loads, so
-      # check the declared OpenSSL here, on every push.
-      - name: Check the .${{ matrix.pkg }} declares the host's OpenSSL
+      # check the declared libraries here, on every push.
+      - name: Check the .${{ matrix.pkg }} declares the host's libraries
         run: |
           set -euo pipefail
           pkg=$(find pkg/target -maxdepth 2 -name "*.${{ matrix.pkg }}" -type f | head -1)
           case "${{ matrix.pkg }}" in
             deb)
-              depends=$(dpkg-deb -f "$pkg" Depends)
-              expected='libssl3 | libssl3t64'
+              depends=$(dpkg-deb -f "$pkg" Depends | sed 's/, */\n/g')
+              expected=('libssl3 | libssl3t64' libtinfo6 zlib1g)
               ;;
             rpm)
               depends=$(rpm -qp --requires "$pkg")
-              expected='openssl-libs'
+              expected=(openssl-libs ncurses-libs zlib)
               ;;
           esac
           echo "$depends"
-          if ! grep -qF "$expected" <<<"$depends"; then
-            echo "::error::$pkg doesn't declare $expected" >&2
+          for name in "${expected[@]}"; do
+            if ! grep -qxF "$name" <<<"$depends"; then
+              echo "::error::$pkg doesn't declare $name" >&2
+              exit 1
+            fi
+          done
+
+      # Levels 2 and 3 leave the same symbols, so build_package.sh's check can't tell which one a build got.
+      - name: Check the FORTIFY_SOURCE level
+        run: |
+          set -euo pipefail
+          # -B prints the compile line although libtoml.a is already built.
+          flags=$(make -Bn toml)
+          if ! grep -q -- -fstack-protector-strong <<<"$flags"; then
+            echo "::error::make -Bn toml doesn't show the hardening flags" >&2
+            exit 1
+          fi
+          case "${{ matrix.distro }}" in
+            ubuntu*)
+              if grep -q _FORTIFY_SOURCE <<<"$flags"; then
+                echo "::error::the Makefile sets _FORTIFY_SOURCE, which replaces the compiler's own level 3" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              if ! grep -q -- -D_FORTIFY_SOURCE=2 <<<"$flags"; then
+                echo "::error::the Makefile doesn't set _FORTIFY_SOURCE=2, and this compiler sets no level" >&2
+                exit 1
+              fi
+              ;;
+          esac
+          # The level was chosen for this compiler, so toml has to be built with it, not with its own Makefile's gcc.
+          if ! CC=cc make -Bn toml | grep -E '^cc .*toml\.c'; then
+            echo "::error::CC=cc make doesn't build toml with cc" >&2
+            exit 1
+          fi
+
+      # What survives is what a build with other flags would link. make deletes jansson's Makefiles after a build, but
+      # one that was killed, or a hand-run configure, leaves them.
+      - name: Check make cleanmodules removes every library and object
+        run: |
+          set -euo pipefail
+          touch modules/jansson/Makefile modules/jansson/src/Makefile
+          make cleanmodules
+          left=$(find modules toml \( -name '*.a' -o -name '*.o' -o -name '*.lo' -o -name '*.la' \
+            -o -path modules/jansson/Makefile -o -path modules/jansson/src/Makefile \))
+          if [[ -n "$left" ]]; then
+            echo "::error::make cleanmodules left: $left" >&2
+            exit 1
+          fi
+
+      # Last, on the clean modules: with LDFLAGS in the environment, make exports the Makefile's own to jansson's configure.
+      - name: Check a build with LDFLAGS in the environment
+        run: |
+          set -euo pipefail
+          map="target/$(uname -s)-$(uname -m)/bin/aql.map"
+          rm -f "$map"
+          LDFLAGS=-L/nonexistent make
+          [[ -s "$map" ]] || { echo "::error::make wrote no $map" >&2; exit 1; }
+          if grep -e '-Map=' modules/jansson/config.log; then
+            echo "::error::jansson's configure got aql's linker map option" >&2
             exit 1
           fi
 

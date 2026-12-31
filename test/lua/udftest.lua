@@ -1,3 +1,6 @@
+-- Copyright 2015 Aerospike
+-- SPDX-License-Identifier: Apache-2.0
+
 function f1(record)
   local bn1   = __Args['bn1'];
   local bn2   = __Args['bn2'];

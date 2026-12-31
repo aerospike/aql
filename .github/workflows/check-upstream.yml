@@ -1,0 +1,37 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+#
+# Looks for new versions of the libraries built into aql, which Dependabot can't
+# see. A failure means that one has a version nobody has looked at yet:
+# .github/bin/check_upstream.sh says what to do about it.
+name: Check upstream libraries
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/bin/check_upstream.sh
+      - .github/workflows/check-upstream.yml
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check upstream libraries
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@fa2e9d605c4eeb9fcad4c99c224cee0c6c7f3594 # v2.16.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 1
+
+      - name: Compare with the versions already known
+        run: .github/bin/check_upstream.sh
